@@ -1,9 +1,15 @@
-"""Core module: !commands, !ping, !version and global error handling."""
+"""Core module: !commands, !ping, !version, !system and global error handling."""
 import logging
+import os
+import platform
+import shutil
 import subprocess
+import time
 
 import discord
 from discord.ext import commands
+
+from modules._util import COLOR, embed, fmt_duration
 
 log = logging.getLogger("core")
 FIELD_LIMIT = 1024
@@ -13,66 +19,73 @@ def usage_of(cmd: commands.Command) -> str:
     return cmd.usage if cmd.usage is not None else cmd.signature
 
 
+def _read(path: str) -> str:
+    try:
+        with open(path) as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def _meminfo() -> dict:
+    info = {}
+    for line in _read("/proc/meminfo").splitlines():
+        key, _, rest = line.partition(":")
+        if rest.strip():
+            info[key] = int(rest.split()[0]) * 1024  # kB -> bytes
+    return info
+
+
+def _mib(n: float) -> str:
+    return f"{n / 1_048_576:.0f}"
+
+
 class Core(commands.Cog, name="Core"):
     """Basic bot commands."""
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
+        self.started = time.time()
 
     # ---------- !commands ----------
-    @commands.command(
-        name="commands",
-        aliases=["help", "cmds"],
-        help="Shows all commands, or details about one command",
-        usage="[command]",
-    )
+    @commands.command(name="commands", aliases=["help", "cmds"],
+                      help="Shows all commands, or details about one command", usage="[command]")
     async def commands_list(self, ctx: commands.Context, *, query: str = None):
         prefix = ctx.clean_prefix
 
-        # Detail view: !commands warn
-        if query:
+        if query:  # detail view: !commands warn
             cmd = self.bot.get_command(query.lower().lstrip(prefix))
             if cmd is None or cmd.hidden:
-                return await ctx.send(f"No command called `{query}`.")
-            embed = discord.Embed(
-                title=f"{prefix}{cmd.qualified_name}",
-                description=cmd.help or "No description.",
-                color=discord.Color.blurple(),
-            )
-            embed.add_field(name="Usage", value=f"`{prefix}{cmd.qualified_name} {usage_of(cmd)}`".replace(" `", "`"), inline=False)
+                return await ctx.send(embed=embed(f"No command called `{query}`."))
+            e = embed(cmd.help or "No description.", title=f"{prefix}{cmd.qualified_name}")
+            e.add_field(name="Usage", value=f"`{prefix}{cmd.qualified_name} {usage_of(cmd)}`".replace(" `", "`"),
+                        inline=False)
             if cmd.aliases:
-                embed.add_field(name="Aliases", value=", ".join(f"`{a}`" for a in cmd.aliases), inline=False)
-            embed.add_field(name="Module", value=cmd.cog_name or "None", inline=False)
-            embed.set_footer(text="Decipher • <> = required, [] = optional")
-            return await ctx.send(embed=embed)
+                e.add_field(name="Aliases", value=" ".join(f"`{a}`" for a in cmd.aliases), inline=False)
+            e.add_field(name="Module", value=cmd.cog_name or "None", inline=False)
+            e.set_footer(text="<> required · [] optional")
+            return await ctx.send(embed=e)
 
-        # List view: every module and its commands
-        embed = discord.Embed(
-            title="Decipher Commands",
-            description=f"Use `{prefix}commands <command>` for details.",
-            color=discord.Color.blurple(),
-        )
-        embed.set_footer(text="Decipher")
+        e = embed(f"`{prefix}commands <command>` for details.", title="decipher")
         for cog_name, cog in sorted(self.bot.cogs.items()):
             cmds = sorted((c for c in cog.get_commands() if not c.hidden), key=lambda c: c.name)
             if not cmds:
                 continue
-            lines = [f"`{prefix}{c.name}` - {c.short_doc or 'No description'}" for c in cmds]
-            # split into several fields if a module gets long
+            lines = [f"`{prefix}{c.name}` {c.short_doc or ''}" for c in cmds]
             chunk, first = "", True
-            for line in lines:
+            for line in lines:  # split long modules over several fields
                 if len(chunk) + len(line) + 1 > FIELD_LIMIT:
-                    embed.add_field(name=f"{cog_name} module" + ("" if first else " (cont.)"), value=chunk, inline=False)
+                    e.add_field(name=f"{cog_name} module" + ("" if first else " (cont.)"), value=chunk, inline=False)
                     chunk, first = "", False
                 chunk += line + "\n"
             if chunk:
-                embed.add_field(name=f"{cog_name} module" + ("" if first else " (cont.)"), value=chunk, inline=False)
-        await ctx.send(embed=embed)
+                e.add_field(name=f"{cog_name} module" + ("" if first else " (cont.)"), value=chunk, inline=False)
+        await ctx.send(embed=e)
 
     # ---------- !ping ----------
     @commands.command(help="Shows the bot's latency")
     async def ping(self, ctx: commands.Context):
-        await ctx.send(f"Pong! `{round(self.bot.latency * 1000)} ms`")
+        await ctx.send(embed=embed(f"`{round(self.bot.latency * 1000)} ms`"))
 
     # ---------- !version ----------
     @commands.command(aliases=["about"], help="Shows which version of Decipher is running")
@@ -81,10 +94,51 @@ class Core(commands.Cog, name="Core"):
             out = subprocess.run(["git", "log", "-1", "--format=%h|%s|%cr"], capture_output=True,
                                  text=True, timeout=5).stdout.strip()
             commit, subject, when = out.split("|", 2)
-            text = f"Commit `{commit}` ({when})\n{subject}"
+            text = f"`{commit}` · {when}\n{subject}"
         except Exception:
             text = "Unknown version (not running from git)."
-        await ctx.send(embed=discord.Embed(title="Decipher", description=text, color=discord.Color.blurple()))
+        await ctx.send(embed=embed(text, title="decipher"))
+
+    # ---------- !system ----------
+    @commands.command(aliases=["sys", "specs", "neofetch"], help="Shows what machine Decipher runs on")
+    async def system(self, ctx: commands.Context):
+        osr = dict(line.split("=", 1) for line in _read("/etc/os-release").splitlines() if "=" in line)
+        os_name = osr.get("PRETTY_NAME", platform.system()).strip('"')
+        host = _read("/sys/class/dmi/id/product_name").strip() or "unknown"
+        cpu = next((l.split(":", 1)[1].strip() for l in _read("/proc/cpuinfo").splitlines()
+                    if l.startswith("model name")), platform.processor() or "unknown")
+        mem = _meminfo()
+        mem_total, mem_avail = mem.get("MemTotal", 0), mem.get("MemAvailable", 0)
+        mem_used = mem_total - mem_avail
+        swap_total = mem.get("SwapTotal", 0)
+        swap_used = swap_total - mem.get("SwapFree", 0)
+        disk = shutil.disk_usage("/")
+        load = " ".join(f"{x:.2f}" for x in os.getloadavg()) if hasattr(os, "getloadavg") else "-"
+        sys_up = float((_read("/proc/uptime").split() or ["0"])[0])
+        rss = next((int(l.split()[1]) * 1024 for l in _read("/proc/self/status").splitlines()
+                    if l.startswith("VmRSS")), 0)
+
+        rows = [
+            ("os", f"{os_name} {platform.machine()}"),
+            ("host", host),
+            ("kernel", platform.release()),
+            ("cpu", f"{cpu} ({os.cpu_count()})"),
+            ("load", load),
+            ("memory", f"{_mib(mem_used)} / {_mib(mem_total)} MiB ({mem_used / mem_total * 100:.0f}%)"
+             if mem_total else "-"),
+            ("swap", f"{_mib(swap_used)} / {_mib(swap_total)} MiB" if swap_total else "none"),
+            ("disk", f"{disk.used / 1e9:.1f} / {disk.total / 1e9:.1f} GB ({disk.used / disk.total * 100:.0f}%)"),
+            ("uptime", f"{fmt_duration(int(sys_up))} · bot {fmt_duration(int(time.time() - self.started))}"),
+            ("bot ram", f"{_mib(rss)} MiB"),
+            ("python", f"{platform.python_version()} · discord.py {discord.__version__}"),
+            ("latency", f"{round(self.bot.latency * 1000)} ms · {len(self.bot.guilds)} server(s)"),
+        ]
+        # labels fade through the spectrum, like light through the glass butterfly
+        prism = [31, 31, 33, 33, 32, 32, 36, 36, 34, 34, 35, 35]
+        head = f"decipher@{platform.node()}"
+        body = "\n".join(f"\u001b[1;{prism[i % len(prism)]}m{k:<8}\u001b[0m {v}" for i, (k, v) in enumerate(rows))
+        text = f"```ansi\n\u001b[1;37m{head}\u001b[0m\n{'─' * len(head)}\n{body}\n```"
+        await ctx.send(embed=discord.Embed(description=text, color=COLOR))
 
     # ---------- error handling for all modules ----------
     @commands.Cog.listener()
@@ -94,28 +148,32 @@ class Core(commands.Cog, name="Core"):
         usage = f"`{ctx.clean_prefix}{ctx.command.qualified_name} {usage_of(ctx.command)}`" if ctx.command else ""
 
         if isinstance(error, commands.MissingRequiredArgument):
-            await ctx.send(f"Missing `{error.param.name}`. Usage: {usage}")
+            text = f"Missing `{error.param.name}`.\n{usage}"
         elif isinstance(error, (commands.MemberNotFound, commands.UserNotFound)):
-            await ctx.send(f"I couldn't find that user. Usage: {usage}")
+            text = f"Couldn't find that user.\n{usage}"
         elif isinstance(error, commands.BadArgument):
-            await ctx.send(f"{error} Usage: {usage}")
+            text = f"{error}\n{usage}"
         elif isinstance(error, commands.MissingPermissions):
             perms = ", ".join(p.replace("_", " ").title() for p in error.missing_permissions)
-            await ctx.send(f"You need the **{perms}** permission for that.")
+            text = f"You need **{perms}** for that."
         elif isinstance(error, commands.BotMissingPermissions):
             perms = ", ".join(p.replace("_", " ").title() for p in error.missing_permissions)
-            await ctx.send(f"I need the **{perms}** permission for that.")
+            text = f"I need **{perms}** for that."
         elif isinstance(error, commands.NoPrivateMessage):
-            await ctx.send("That command only works in a server.")
+            text = "That only works in a server."
         elif isinstance(error, commands.CommandOnCooldown):
-            await ctx.send(f"Slow down, try again in {error.retry_after:.1f}s.")
+            text = f"Slow down, try again in {error.retry_after:.1f}s."
         elif isinstance(error, commands.CheckFailure):
-            await ctx.send("You can't use that command.")
+            text = "You can't use that command."
         elif isinstance(error, commands.CommandInvokeError) and isinstance(error.original, discord.Forbidden):
-            await ctx.send("Discord didn't let me do that. Check that my role is above the target's role.")
+            text = "Discord didn't let me do that. My role probably needs to be higher."
         else:
             log.exception("Error in command %s", ctx.command, exc_info=error)
-            await ctx.send("Something went wrong. Check the bot console.")
+            text = "Something went wrong. It's in the logs."
+        try:
+            await ctx.send(embed=embed(text))
+        except discord.HTTPException:
+            pass
 
 
 async def setup(bot: commands.Bot):
