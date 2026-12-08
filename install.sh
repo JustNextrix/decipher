@@ -2,34 +2,41 @@
 # Decipher one-time installer (Ubuntu/Debian). Run with:
 #   bash <(curl -sL https://raw.githubusercontent.com/JustNextrix/decipher/main/install.sh)
 # Sets up: swap, Python, the bot, a 24/7 service, and auto-updates from GitHub every 2 minutes.
+# Safe to run again: it skips anything that's already done.
 set -euo pipefail
 
 REPO="https://github.com/JustNextrix/decipher.git"
 APP_USER="$(whoami)"
 APP_DIR="$HOME/decipher"
+# no interactive "restart services?" dialogs, and don't restart sshd under us
+export DEBIAN_FRONTEND=noninteractive
+export NEEDRESTART_MODE=l
+export NEEDRESTART_SUSPEND=1
 
 echo "==> Adding 2 GB swap (if missing)"
 if ! swapon --show | grep -q /swapfile; then
-    sudo fallocate -l 2G /swapfile
+    [ -f /swapfile ] || sudo fallocate -l 2G /swapfile
     sudo chmod 600 /swapfile
-    sudo mkswap /swapfile >/dev/null
+    sudo mkswap /swapfile >/dev/null 2>&1 || true
     sudo swapon /swapfile
     grep -q '^/swapfile' /etc/fstab || echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab >/dev/null
 fi
 
-echo "==> Installing Python and git"
-sudo apt-get update -y -qq
-sudo apt-get install -y -qq python3 python3-venv python3-pip git >/dev/null
+echo "==> Installing Python and git (takes 1-2 min, looks frozen, it's fine)"
+sudo -E apt-get update -y -qq
+sudo -E apt-get install -y -qq -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
+    python3 python3-venv python3-pip git >/dev/null
 
 echo "==> Getting the bot from GitHub"
 if [ -d "$APP_DIR/.git" ]; then
     git -C "$APP_DIR" fetch -q origin main
     git -C "$APP_DIR" reset -q --hard origin/main
 else
+    rm -rf "$APP_DIR"
     git clone -q "$REPO" "$APP_DIR"
 fi
 
-echo "==> Creating virtual environment"
+echo "==> Creating virtual environment (about 1 min)"
 python3 -m venv "$APP_DIR/venv"
 "$APP_DIR/venv/bin/pip" install -q --upgrade pip
 "$APP_DIR/venv/bin/pip" install -q -r "$APP_DIR/requirements.txt"
