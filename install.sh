@@ -23,8 +23,8 @@ if ! swapon --show | grep -q /swapfile; then
 fi
 
 echo "==> Installing Python and git (takes 1-2 min, looks frozen, it's fine)"
-sudo -E apt-get update -y -qq
-sudo -E apt-get install -y -qq -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
+sudo -E apt-get -o DPkg::Lock::Timeout=600 update -y -qq
+sudo -E apt-get -o DPkg::Lock::Timeout=600 install -y -qq -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
     python3 python3-venv python3-pip git >/dev/null
 
 echo "==> Getting the bot from GitHub"
