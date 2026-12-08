@@ -158,14 +158,25 @@ class Feedback(commands.Cog, name="Feedback"):
     async def feedsend(self, ctx: commands.Context):
         if ctx.guild.id in self.sending:
             return await ctx.send(embed=embed("A feedback send is already running."))
-        members = [m for m in ctx.guild.members if not m.bot]
+        # skip people who were asked in the last 7 days or already have a feedback open
+        recent = {r["user_id"] for r in db.execute(
+            "SELECT user_id FROM feedback_invites WHERE guild_id=? AND invited_at>?", (ctx.guild.id, now() - 7 * 86400))}
+        recent |= {r["user_id"] for r in db.execute(
+            "SELECT user_id FROM feedback_sessions WHERE guild_id=? AND status='open'", (ctx.guild.id,))}
+        members = [m for m in ctx.guild.members if not m.bot and m.id not in recent]
+        skipped = sum(1 for m in ctx.guild.members if not m.bot and m.id in recent)
+        if not members:
+            return await ctx.send(embed=embed(f"Everyone was already asked in the last 7 days ({skipped} people).",
+                                              title="feedsend"))
         view = ConfirmView(ctx.author)
+        extra = f"\n-# skipping {skipped} already asked in the last 7 days" if skipped else ""
         msg = await ctx.send(embed=embed(f"This DMs **{len(members)}** members asking for feedback. "
-                                         f"It takes about {max(1, len(members) * 3 // 2 // 60)} min. Go?",
+                                         f"It takes about {max(1, len(members) * 3 // 2 // 60)} min. Go?{extra}",
                                          title="feedsend"), view=view)
         await view.wait()
         if not view.ok:
-            return await msg.edit(embed=embed("Cancelled.", title="feedsend"), view=None)
+            await self.status(ctx, msg, "Cancelled.")
+            return
         ctx.done = True
         self.sending.add(ctx.guild.id)
         sent = failed = 0
@@ -176,12 +187,30 @@ class Feedback(commands.Cog, name="Feedback"):
                 else:
                     failed += 1
                 if i % 20 == 0:
-                    await msg.edit(embed=embed(f"Sending... {i}/{len(members)}", title="feedsend"), view=None)
+                    msg = await self.status(ctx, msg, f"Sending... {i}/{len(members)}")
                 await asyncio.sleep(1.5)  # gentle pace so Discord doesn't flag it as spam
         finally:
             self.sending.discard(ctx.guild.id)
-        await msg.edit(embed=embed(f"Done. Sent to **{sent}**, couldn't DM **{failed}** (DMs closed).",
-                                   title="feedsend"), view=None)
+        await self.status(ctx, msg, f"Done. Sent to **{sent}**, couldn't DM **{failed}** (DMs closed)."
+                                    + (f"\n-# skipped {skipped} already asked" if skipped else ""))
+
+    async def status(self, ctx: commands.Context, msg: Optional[discord.Message], text: str):
+        """Updates the progress message; if it was deleted, posts a new one instead of crashing."""
+        e = embed(text, title="feedsend")
+        if msg is not None:
+            try:
+                await msg.edit(embed=e, view=None)
+                return msg
+            except discord.HTTPException:
+                pass
+        try:
+            return await ctx.send(embed=e)
+        except discord.HTTPException:
+            try:
+                await ctx.author.send(embed=e)
+            except discord.HTTPException:
+                pass
+            return None
 
     @commands.command(help="Sends the feedback invitation to one user, to test it", usage="<user>")
     @commands.guild_only()
