@@ -9,6 +9,7 @@ import time
 import discord
 from discord.ext import commands
 
+from modules._db import module_enabled
 from modules._util import COLOR, embed, fmt_duration
 
 log = logging.getLogger("core")
@@ -69,8 +70,8 @@ class Core(commands.Cog, name="Utility"):
         e = embed(f"`{prefix}commands <command>` for details.", title="decipher")
         for cog_name, cog in sorted(self.bot.cogs.items()):
             cmds = sorted((c for c in cog.get_commands() if not c.hidden), key=lambda c: c.name)
-            if not cmds:
-                continue
+            if not cmds or (ctx.guild and not module_enabled(ctx.guild.id, cog_name)):
+                continue  # empty or switched off in the dashboard
             lines = [f"`{prefix}{c.name}` {c.short_doc or ''}" for c in cmds]
             chunk, first = (f"-# {cog.description}\n" if cog.description else ""), True
             for line in lines:  # split long modules over several fields

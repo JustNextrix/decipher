@@ -1,0 +1,847 @@
+"""Web dashboard: runs inside the bot (aiohttp), log in with Discord.
+
+Every page is a "section" that needs a Discord permission (e.g. Cases needs Timeout Members).
+Admins can also grant whole sections to extra roles on the Access page. Configure with .env:
+DASHBOARD_URL=https://dash.example.com, DISCORD_CLIENT_SECRET=..., DASHBOARD_PORT=8080."""
+import asyncio
+import html
+import re
+import json
+import logging
+import os
+import platform
+import secrets
+import shutil
+import subprocess
+import time
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
+from typing import Dict, List, Optional
+from urllib.parse import urlencode
+
+import aiohttp
+import discord
+from aiohttp import web
+from discord.ext import commands, tasks
+
+from modules._db import bump_stat, db, get_setting, module_enabled, now, save_transcript
+from modules._util import embed, fmt_duration
+
+log = logging.getLogger("dashboard")
+
+DASH_URL = os.getenv("DASHBOARD_URL", "").rstrip("/")
+CLIENT_SECRET = os.getenv("DISCORD_CLIENT_SECRET", "")
+HOST = os.getenv("DASHBOARD_HOST", "127.0.0.1")
+PORT = int(os.getenv("DASHBOARD_PORT", "8080"))
+API = "https://discord.com/api/v10"
+SESSION_DAYS = 7
+ALWAYS_ON = {"Utility", "Dashboard"}  # can't be switched off
+
+db.executescript(
+    """
+    CREATE TABLE IF NOT EXISTS dash_sessions (
+        token TEXT PRIMARY KEY, user_id INTEGER NOT NULL, name TEXT NOT NULL, avatar TEXT,
+        csrf TEXT NOT NULL, expires INTEGER NOT NULL);
+    """
+)
+db.commit()
+
+# key, label, Discord permission needed, short description
+SECTIONS = [
+    ("general", "General", "manage_guild", "Prefix and which modules are on"),
+    ("logging", "Logging", "manage_guild", "Where logs go"),
+    ("welcome", "Welcome", "manage_roles", "Welcome message and autorole"),
+    ("jail", "Jail", "moderate_members", "Jail role and channel"),
+    ("feedback", "Feedback", "moderate_members", "Feedback category and log channels"),
+    ("cases", "Cases", "moderate_members", "Every moderation action"),
+    ("warnings", "Warnings", "moderate_members", "All warnings"),
+    ("transcripts", "Transcripts", "moderate_members", "Jail and feedback conversations"),
+    ("stats", "Stats", "view_audit_log", "Activity over the last 30 days"),
+    ("status", "Bot", "manage_guild", "Uptime, version, machine"),
+    ("access", "Access", "administrator", "Which roles can open which section"),
+]
+SECTION = {s[0]: s for s in SECTIONS}
+ACTION_NAMES = {"warn": "Warn", "kick": "Kick", "ban": "Ban", "tempban": "Tempban", "unban": "Unban",
+                "softban": "Softban", "mute": "Mute", "unmute": "Unmute", "jail": "Jail", "unjail": "Unjail"}
+esc = html.escape
+TRANSCRIPT_FILE = re.compile(r"^(jail-\d+|feedback-\d+)\.txt$")
+MENTION = re.compile(r"<@!?(\d+)>")
+
+
+def guild_of(args) -> Optional[int]:
+    """Finds which server an event belongs to, whatever its arguments look like."""
+    for a in args:
+        if isinstance(a, discord.Guild):
+            return a.id
+        g = getattr(a, "guild", None)
+        if isinstance(g, discord.Guild):
+            return g.id
+        gid = getattr(a, "guild_id", None)
+        if isinstance(gid, int):
+            return gid
+    return None
+
+
+def save_settings(guild_id: int, updates: dict) -> None:
+    """Writes several settings at once; None removes a key so the bot falls back to its default."""
+    row = db.execute("SELECT data FROM settings WHERE guild_id=?", (guild_id,)).fetchone()
+    data = json.loads(row["data"]) if row else {}
+    for k, v in updates.items():
+        if v is None:
+            data.pop(k, None)
+        else:
+            data[k] = v
+    db.execute("INSERT INTO settings (guild_id, data) VALUES (?, ?) "
+               "ON CONFLICT(guild_id) DO UPDATE SET data=excluded.data", (guild_id, json.dumps(data)))
+    db.commit()
+
+
+def perm_label(perm: str) -> str:
+    return perm.replace("_", " ").title()
+
+
+# ======================================================================= HTML
+
+CSS = """
+:root{--bg:#070708;--panel:rgba(255,255,255,.035);--line:rgba(255,255,255,.08);--text:#e9e9ee;--dim:#8d8d99;
+--prism:linear-gradient(90deg,#ff5f6d,#ffc371,#47e6a0,#3fb5ff,#a66bff)}
+*{box-sizing:border-box}html,body{margin:0;background:var(--bg);color:var(--text);
+font:14px/1.5 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+body{background:radial-gradient(900px 500px at 85% -10%,rgba(120,90,255,.08),transparent),
+radial-gradient(700px 400px at -10% 110%,rgba(60,200,255,.06),transparent),var(--bg);min-height:100vh}
+body:before{content:"";position:fixed;top:0;left:0;right:0;height:2px;background:var(--prism);opacity:.8;z-index:9}
+a{color:inherit}code,pre,.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.wrap{display:flex;min-height:100vh}
+nav.side{width:230px;flex-shrink:0;border-right:1px solid var(--line);padding:22px 14px;position:sticky;top:0;height:100vh;overflow:auto}
+.brand{font-weight:700;letter-spacing:.5px;font-size:17px;padding:0 10px 4px}.brand span{background:var(--prism);
+-webkit-background-clip:text;background-clip:text;color:transparent}
+.guild{display:flex;gap:10px;align-items:center;padding:14px 10px;margin:10px 0;border:1px solid var(--line);border-radius:12px;background:var(--panel)}
+.guild img,.gicon{width:32px;height:32px;border-radius:9px;background:#15151a;flex-shrink:0;display:grid;place-items:center;font-weight:700}
+nav.side a{display:block;padding:7px 10px;border-radius:8px;text-decoration:none;color:var(--dim)}
+nav.side a:hover{color:var(--text);background:var(--panel)}nav.side a.on{color:var(--text);background:rgba(255,255,255,.06)}
+nav.side .lbl{font-size:11px;text-transform:uppercase;letter-spacing:1px;color:#5c5c66;padding:14px 10px 4px}
+main{flex:1;padding:34px 40px;max-width:1100px}
+h1{font-size:24px;margin:0 0 4px;font-weight:650}h2{font-size:16px;margin:28px 0 10px}
+.sub{color:var(--dim);margin:0 0 24px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:18px 20px;margin-bottom:14px;
+backdrop-filter:blur(8px)}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:12px}
+.tile{display:block;text-decoration:none;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:16px 18px;transition:.15s}
+.tile:hover{border-color:rgba(255,255,255,.22);transform:translateY(-1px)}.tile b{display:block;margin-bottom:2px}
+.tile small{color:var(--dim)}.num{font-size:26px;font-weight:650}
+label{display:block;font-weight:600;margin:14px 0 6px}label small{font-weight:400;color:var(--dim)}
+input[type=text],select,textarea{width:100%;background:#0e0e12;color:var(--text);border:1px solid var(--line);
+border-radius:9px;padding:9px 11px;font:inherit}select[multiple]{min-height:130px}
+input:focus,select:focus,textarea:focus{outline:none;border-color:rgba(255,255,255,.3)}
+.check{display:flex;gap:9px;align-items:center;font-weight:400;margin:8px 0}.check input{width:16px;height:16px}
+button,.btn{display:inline-block;background:#f0f0f3;color:#0b0b0d;border:0;border-radius:9px;padding:9px 16px;
+font:inherit;font-weight:600;cursor:pointer;text-decoration:none}
+button.ghost,.btn.ghost{background:transparent;color:var(--text);border:1px solid var(--line)}
+button.danger{background:transparent;color:#ff7a85;border:1px solid rgba(255,90,100,.35)}
+button.small{padding:4px 10px;font-size:12px}
+table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:9px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+th{color:var(--dim);font-weight:500;font-size:12px;text-transform:uppercase;letter-spacing:.6px}
+.pill{display:inline-block;padding:1px 8px;border-radius:99px;border:1px solid var(--line);font-size:12px}
+.ok{color:#7ee0a8}.note{color:var(--dim);font-size:13px}.flash{border-color:rgba(126,224,168,.35)}
+.err{border-color:rgba(255,90,100,.35)}pre.tx{white-space:pre-wrap;word-break:break-word;font-size:12.5px;max-height:70vh;overflow:auto}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:end}.row>*{flex:1;min-width:160px}
+.legend span{margin-right:14px;color:var(--dim)}.legend i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:5px}
+.center{min-height:100vh;display:grid;place-items:center;text-align:center;padding:20px}
+.hero h1{font-size:44px;letter-spacing:1px}.hero p{color:var(--dim);max-width:420px;margin:8px auto 26px}
+@media(max-width:820px){.wrap{display:block}nav.side{width:auto;height:auto;position:static;border-right:0;
+border-bottom:1px solid var(--line);display:flex;flex-wrap:wrap;gap:4px;padding:14px}
+nav.side .lbl,.guild{display:none}main{padding:22px 16px}}
+"""
+
+LOCAL_TIME_JS = """<script>
+document.querySelectorAll('[data-ts]').forEach(e=>{const d=new Date(+e.dataset.ts*1000);
+e.textContent=d.toLocaleString([], {year:'numeric',month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'})});
+</script>"""
+
+
+def when(ts: Optional[int]) -> str:
+    if not ts:
+        return "-"
+    fallback = datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    return f'<span data-ts="{int(ts)}">{fallback}</span>'
+
+
+def layout(title: str, body: str, user=None, guild: Optional[discord.Guild] = None, sections=(), active="") -> str:
+    side = ""
+    if guild is not None:
+        icon = (f'<img src="{esc(guild.icon.url)}" alt="">' if guild.icon
+                else f'<div class="gicon">{esc(guild.name[:1])}</div>')
+        links = "".join(
+            f'<a class="{"on" if key == active else ""}" href="/g/{guild.id}/{key}">{esc(SECTION[key][1])}</a>'
+            for key in sections)
+        side = (f'<nav class="side"><div class="brand"><a href="/" style="text-decoration:none"><span>decipher</span></a></div>'
+                f'<div class="guild">{icon}<div><b>{esc(guild.name)}</b><br><small class="note">{guild.member_count} members</small></div></div>'
+                f'<a class="{"on" if active == "home" else ""}" href="/g/{guild.id}">Overview</a>'
+                f'<div class="lbl">Sections</div>{links}<div class="lbl">You</div>'
+                f'<a href="/">Servers</a><a href="/logout">Log out ({esc(user["name"]) if user else ""})</a></nav>')
+    return (f'<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" '
+            f'content="width=device-width,initial-scale=1"><title>{esc(title)} · decipher</title>'
+            f'<style>{CSS}</style></head><body><div class="wrap">{side}<main>{body}</main></div>{LOCAL_TIME_JS}</body></html>')
+
+
+def bar_chart(days: List[str], series: List[tuple], height: int = 170) -> str:
+    """Grouped bar chart as inline SVG. series = [(label, color, [values])]."""
+    n, k = len(days), max(1, len(series))
+    top = max([1] + [v for _, _, vals in series for v in vals])
+    w, pad = 760, 30
+    slot = (w - pad) / max(1, n)
+    bw = max(2.0, slot * 0.75 / k)
+    bars = []
+    for si, (_, color, vals) in enumerate(series):
+        for i, v in enumerate(vals):
+            h = (v / top) * (height - 24)
+            x = pad + i * slot + si * bw + slot * 0.125
+            bars.append(f'<rect x="{x:.1f}" y="{height - h:.1f}" width="{bw:.1f}" height="{h:.1f}" rx="2" '
+                        f'fill="{color}"><title>{esc(days[i])}: {v}</title></rect>')
+    grid = "".join(f'<line x1="{pad}" x2="{w}" y1="{y:.0f}" y2="{y:.0f}" stroke="rgba(255,255,255,.06)"/>'
+                   f'<text x="0" y="{y + 4:.0f}" fill="#5c5c66" font-size="10">{val}</text>'
+                   for y, val in ((height, 0), (height - (height - 24) / 2, round(top / 2)), (24, top)))
+    labels = "".join(f'<text x="{pad + i * slot + slot / 2:.1f}" y="{height + 14}" fill="#5c5c66" font-size="10" '
+                     f'text-anchor="middle">{esc(days[i][5:])}</text>' for i in range(0, n, max(1, n // 8)))
+    legend = "".join(f'<span><i style="background:{c}"></i>{esc(lbl)}</span>' for lbl, c, _ in series)
+    return (f'<div class="legend">{legend}</div><svg viewBox="0 0 {w} {height + 20}" width="100%" '
+            f'role="img">{grid}{"".join(bars)}{labels}</svg>')
+
+
+# ======================================================================= cog
+
+class Dashboard(commands.Cog, name="Dashboard"):
+    """The web dashboard and server-wide module switches."""
+
+    def __init__(self, bot: commands.Bot):
+        self.bot = bot
+        self.started = time.time()
+        self.runner: Optional[web.AppRunner] = None
+        self.message_counts: Dict[int, int] = defaultdict(int)
+
+    async def cog_load(self):
+        self.bot.add_check(self.module_check)
+        self.flush_counts.start()
+        app = web.Application(client_max_size=2 * 1024 * 1024)
+        app.add_routes([
+            web.get("/", self.home), web.get("/login", self.login), web.get("/callback", self.callback),
+            web.get("/logout", self.logout), web.get("/g/{gid}", self.overview),
+            web.get("/g/{gid}/cases", self.cases), web.post("/g/{gid}/cases/{num}/reason", self.case_reason),
+            web.post("/g/{gid}/cases/{num}/delete", self.case_delete),
+            web.get("/g/{gid}/warnings", self.warnings), web.post("/g/{gid}/warnings/{wid}/delete", self.warning_delete),
+            web.get("/g/{gid}/transcripts", self.transcripts), web.get("/g/{gid}/transcripts/{tid}", self.transcript),
+            web.get("/g/{gid}/stats", self.stats), web.get("/g/{gid}/status", self.status),
+            web.post("/g/{gid}/status/restart", self.restart),
+            web.get("/g/{gid}/{section}", self.settings_page), web.post("/g/{gid}/{section}", self.settings_save),
+        ])
+        self.runner = web.AppRunner(app, access_log=None)
+        await self.runner.setup()
+        try:
+            await web.TCPSite(self.runner, HOST, PORT).start()
+            log.info("Dashboard on http://%s:%s (public: %s)", HOST, PORT, DASH_URL or "not configured")
+        except OSError:
+            log.exception("Dashboard couldn't start on port %s", PORT)
+
+    async def cog_unload(self):
+        self.bot.remove_check(self.module_check)
+        self.flush_counts.cancel()
+        if self.runner:
+            await self.runner.cleanup()
+
+    # ---------- module switches + message counter ----------
+    async def module_check(self, ctx: commands.Context) -> bool:
+        cog = ctx.command.cog_name if ctx.command else None
+        if ctx.guild and cog and cog not in ALWAYS_ON and not module_enabled(ctx.guild.id, cog):
+            await ctx.send(embed=embed(f"The {cog} module is turned off on this server."))
+            err = commands.CheckFailure("module off")
+            err.handled = True
+            raise err
+        return True
+
+    @commands.Cog.listener()
+    async def on_ready(self):
+        self.gate_listeners()
+
+    def gate_listeners(self):
+        """Switched-off modules also stop reacting to events (joins, deleted messages, ...)."""
+        for cog_name, cog in list(self.bot.cogs.items()):
+            if cog_name in ALWAYS_ON or getattr(cog, "_dash_gated", False):
+                continue
+            for event, func in cog.get_listeners():
+                self.bot.remove_listener(func, event)
+
+                async def gated(*args, _func=func, _cog=cog_name, **kwargs):
+                    gid = guild_of(args)
+                    if gid is not None and not module_enabled(gid, _cog):
+                        return
+                    return await _func(*args, **kwargs)
+
+                self.bot.add_listener(gated, event)
+            cog._dash_gated = True
+
+    @commands.Cog.listener()
+    async def on_member_join(self, member: discord.Member):
+        bump_stat(member.guild.id, "joins")
+
+    @commands.Cog.listener()
+    async def on_member_remove(self, member: discord.Member):
+        bump_stat(member.guild.id, "leaves")
+
+    @commands.Cog.listener()
+    async def on_message(self, message: discord.Message):
+        if message.guild is None:
+            return
+        if not message.author.bot:
+            self.message_counts[message.guild.id] += 1
+        elif message.author.id == self.bot.user.id:
+            await self.capture_transcript(message)
+
+    async def capture_transcript(self, message: discord.Message):
+        """Jail and feedback transcripts the bot posts in the logs also get saved for the dashboard."""
+        for a in message.attachments:
+            m = TRANSCRIPT_FILE.match(a.filename)
+            if not m:
+                continue
+            try:
+                body = (await a.read()).decode("utf-8", "replace")
+            except discord.HTTPException:
+                return
+            kind = "jail" if a.filename.startswith("jail") else "feedback"
+            names = []
+            for e in message.embeds:
+                for f in e.fields:
+                    if f.name in ("People", "Member"):
+                        for uid in MENTION.findall(f.value or ""):
+                            u = self.bot.get_user(int(uid))
+                            names.append(str(u) if u else uid)
+            label = "Jail" if kind == "jail" else (message.embeds[0].title.capitalize() if message.embeds and
+                                                   message.embeds[0].title else "Feedback")
+            title = f"{label} · {', '.join(names)}" if names else label
+            save_transcript(message.guild.id, kind, title[:200], body, message.jump_url)
+            return
+
+    @tasks.loop(seconds=60)
+    async def flush_counts(self):
+        counts, self.message_counts = self.message_counts, defaultdict(int)
+        for gid, n in counts.items():
+            bump_stat(gid, "messages", n)
+
+    # ---------- auth helpers ----------
+    def session(self, request: web.Request):
+        token = request.cookies.get("dsid")
+        if not token:
+            return None
+        row = db.execute("SELECT * FROM dash_sessions WHERE token=? AND expires>?", (token, now())).fetchone()
+        return row
+
+    def can(self, member: Optional[discord.Member], section: str) -> bool:
+        if member is None:
+            return False
+        if member.guild.owner_id == member.id or member.guild_permissions.administrator:
+            return True
+        if section == "access":
+            return False
+        if getattr(member.guild_permissions, SECTION[section][2], False):
+            return True
+        granted = set(get_setting(member.guild.id, "dash_roles", {}).get(section, []))
+        return any(r.id in granted for r in member.roles)
+
+    def allowed_sections(self, member) -> List[str]:
+        return [key for key, *_ in SECTIONS if self.can(member, key)]
+
+    def context(self, request: web.Request, section: Optional[str]):
+        """Session + guild + member, or raises a redirect/403 page."""
+        sess = self.session(request)
+        if sess is None:
+            raise web.HTTPFound("/login")
+        try:
+            guild = self.bot.get_guild(int(request.match_info["gid"]))
+        except ValueError:
+            guild = None
+        member = guild.get_member(sess["user_id"]) if guild else None
+        if guild is None or member is None:
+            raise web.HTTPFound("/")
+        if section and not self.can(member, section):
+            perm = perm_label(SECTION[section][2])
+            raise web.HTTPForbidden(text=layout("No access", f'<div class="card err"><h1>No access</h1><p class="sub">'
+                                                f'This section needs the <b>{esc(perm)}</b> permission, or a role an '
+                                                f'admin gave access to.</p><a class="btn ghost" href="/g/{guild.id}">'
+                                                f'Back</a></div>', sess, guild, self.allowed_sections(member)),
+                                    content_type="text/html")
+        return sess, guild, member
+
+    async def form(self, request: web.Request, sess):
+        data = await request.post()
+        if not secrets.compare_digest(str(data.get("csrf", "")), sess["csrf"]):
+            raise web.HTTPForbidden(text="Bad form token, reload the page and try again.")
+        return data
+
+    def page(self, title, body, sess, guild, member, active):
+        return web.Response(text=layout(title, body, sess, guild, self.allowed_sections(member), active),
+                            content_type="text/html")
+
+    @staticmethod
+    def csrf_input(sess) -> str:
+        return f'<input type="hidden" name="csrf" value="{esc(sess["csrf"])}">'
+
+    # ---------- login ----------
+    async def home(self, request: web.Request):
+        sess = self.session(request)
+        if sess is None:
+            setup_note = "" if (DASH_URL and CLIENT_SECRET) else (
+                '<p class="note">Login isn\'t configured yet: run the dashboard setup script on the server.</p>')
+            return web.Response(content_type="text/html", text=layout("Login", (
+                f'<div class="center"><div class="hero"><h1><span style="background:var(--prism);-webkit-background-clip:text;'
+                f'background-clip:text;color:transparent">decipher</span></h1><p>Settings, cases, transcripts and stats '
+                f'for your server.</p><a class="btn" href="/login">Log in with Discord</a>{setup_note}</div></div>')))
+        tiles = []
+        for g in sorted(self.bot.guilds, key=lambda g: g.name.lower()):
+            m = g.get_member(sess["user_id"])
+            secs = self.allowed_sections(m)
+            if not secs:
+                continue
+            icon = (f'<img src="{esc(g.icon.url)}" style="width:40px;height:40px;border-radius:11px" alt="">' if g.icon
+                    else f'<div class="gicon" style="width:40px;height:40px">{esc(g.name[:1])}</div>')
+            tiles.append(f'<a class="tile" href="/g/{g.id}"><div style="display:flex;gap:12px;align-items:center">'
+                         f'{icon}<div><b>{esc(g.name)}</b><small>{len(secs)} section(s) for you</small></div></div></a>')
+        body = (f'<h1>Hi, {esc(sess["name"])}</h1><p class="sub">Pick a server.</p>'
+                f'<div class="grid">{"".join(tiles) or "<p class=note>No servers where you have dashboard access.</p>"}</div>'
+                f'<p style="margin-top:30px"><a class="btn ghost" href="/logout">Log out</a></p>')
+        return web.Response(text=layout("Servers", body), content_type="text/html")
+
+    async def login(self, request: web.Request):
+        if not (DASH_URL and CLIENT_SECRET):
+            return web.Response(text="Dashboard login isn't configured yet.", status=503)
+        state = secrets.token_urlsafe(16)
+        params = urlencode({"client_id": self.bot.application_id, "redirect_uri": f"{DASH_URL}/callback",
+                            "response_type": "code", "scope": "identify", "state": state})
+        resp = web.HTTPFound(f"https://discord.com/oauth2/authorize?{params}")
+        resp.set_cookie("dstate", state, max_age=600, httponly=True, secure=DASH_URL.startswith("https"),
+                        samesite="Lax")
+        raise resp
+
+    async def callback(self, request: web.Request):
+        code, state = request.query.get("code"), request.query.get("state")
+        if not code or not state or state != request.cookies.get("dstate"):
+            raise web.HTTPFound("/")
+        async with aiohttp.ClientSession() as http:
+            async with http.post(f"{API}/oauth2/token", data={
+                "client_id": str(self.bot.application_id), "client_secret": CLIENT_SECRET,
+                "grant_type": "authorization_code", "code": code, "redirect_uri": f"{DASH_URL}/callback",
+            }) as r:
+                if r.status != 200:
+                    log.warning("OAuth token exchange failed: %s %s", r.status, await r.text())
+                    return web.Response(text="Discord login failed. Check the client secret and redirect URL.",
+                                        status=400)
+                token = (await r.json())["access_token"]
+            async with http.get(f"{API}/users/@me", headers={"Authorization": f"Bearer {token}"}) as r:
+                me = await r.json()
+        sid = secrets.token_urlsafe(32)
+        avatar = (f"https://cdn.discordapp.com/avatars/{me['id']}/{me['avatar']}.png" if me.get("avatar") else None)
+        db.execute("INSERT INTO dash_sessions (token, user_id, name, avatar, csrf, expires) VALUES (?,?,?,?,?,?)",
+                   (sid, int(me["id"]), me.get("global_name") or me["username"], avatar,
+                    secrets.token_urlsafe(16), now() + SESSION_DAYS * 86400))
+        db.execute("DELETE FROM dash_sessions WHERE expires<?", (now(),))
+        db.commit()
+        resp = web.HTTPFound("/")
+        resp.set_cookie("dsid", sid, max_age=SESSION_DAYS * 86400, httponly=True,
+                        secure=DASH_URL.startswith("https"), samesite="Lax")
+        resp.del_cookie("dstate")
+        raise resp
+
+    async def logout(self, request: web.Request):
+        token = request.cookies.get("dsid")
+        if token:
+            db.execute("DELETE FROM dash_sessions WHERE token=?", (token,))
+            db.commit()
+        resp = web.HTTPFound("/")
+        resp.del_cookie("dsid")
+        raise resp
+
+    # ---------- overview ----------
+    async def overview(self, request: web.Request):
+        sess, guild, member = self.context(request, None)
+        secs = self.allowed_sections(member)
+        if not secs:
+            raise web.HTTPFound("/")
+        gid = guild.id
+        cases = db.execute("SELECT COUNT(*) FROM cases WHERE guild_id=?", (gid,)).fetchone()[0]
+        jailed = db.execute("SELECT COUNT(*) FROM jailed WHERE guild_id=?", (gid,)).fetchone()[0]
+        try:
+            fb = db.execute("SELECT COUNT(*) FROM feedback_sessions WHERE guild_id=? AND status='open'", (gid,)).fetchone()[0]
+        except Exception:
+            fb = 0
+        stats = (f'<div class="grid" style="margin-bottom:22px">'
+                 f'<div class="card"><div class="num">{guild.member_count}</div><small class="note">members</small></div>'
+                 f'<div class="card"><div class="num">{cases}</div><small class="note">cases</small></div>'
+                 f'<div class="card"><div class="num">{jailed}</div><small class="note">in jail</small></div>'
+                 f'<div class="card"><div class="num">{fb}</div><small class="note">open feedback</small></div></div>')
+        tiles = "".join(f'<a class="tile" href="/g/{gid}/{key}"><b>{esc(label)}</b><small>{esc(desc)}</small></a>'
+                        for key, label, _, desc in SECTIONS if key in secs)
+        body = f'<h1>{esc(guild.name)}</h1><p class="sub">Overview</p>{stats}<div class="grid">{tiles}</div>'
+        return self.page("Overview", body, sess, guild, member, "home")
+
+    # ---------- settings ----------
+    def channel_options(self, guild, selected, kind="text", none_label="(default)"):
+        chans = guild.categories if kind == "category" else guild.text_channels
+        opts = [f'<option value="">{esc(none_label)}</option>']
+        for c in chans:
+            label = c.name if kind == "category" else f"#{c.name}"
+            sel = " selected" if selected and int(selected) == c.id else ""
+            opts.append(f'<option value="{c.id}"{sel}>{esc(label)}</option>')
+        return "".join(opts)
+
+    def role_options(self, guild, selected_ids, none_label=None):
+        selected_ids = {int(i) for i in (selected_ids or [])}
+        opts = [f'<option value="">{esc(none_label)}</option>'] if none_label else []
+        for r in reversed(guild.roles):
+            if r.is_default() or r.managed:
+                continue
+            sel = " selected" if r.id in selected_ids else ""
+            opts.append(f'<option value="{r.id}"{sel}>{esc(r.name)}</option>')
+        return "".join(opts)
+
+    def toggleable_modules(self) -> List[str]:
+        return sorted(name for name in self.bot.cogs if name not in ALWAYS_ON)
+
+    def settings_form(self, section: str, guild: discord.Guild, sess) -> str:
+        g = lambda key, default=None: get_setting(guild.id, key, default)  # noqa: E731
+        if section == "general":
+            disabled = set(g("disabled_modules", []))
+            mods = "".join(f'<label class="check"><input type="checkbox" name="mod" value="{esc(m)}"'
+                           f'{"" if m in disabled else " checked"}> {esc(m)}</label>' for m in self.toggleable_modules())
+            return (f'<label>Prefix <small>· 1 to 5 characters</small></label>'
+                    f'<input type="text" name="prefix" maxlength="5" value="{esc(g("prefix") or os.getenv("PREFIX", "!"))}">'
+                    f'<label>Modules <small>· unticked modules stop working on this server</small></label>{mods}')
+        if section == "logging":
+            return (f'<label>Log channel <small>· mod actions, server changes, deleted messages</small></label>'
+                    f'<select name="log_channel_id">{self.channel_options(guild, g("log_channel_id"), none_label="(create #mod-logs)")}</select>')
+        if section == "welcome":
+            from modules.welcome import DEFAULT_AUTOROLES, DEFAULT_CHANNEL_ID
+            on = " checked" if g("welcome_enabled", True) else ""
+            return (f'<label class="check"><input type="checkbox" name="welcome_enabled" value="1"{on}> Send welcome messages</label>'
+                    f'<div class="row"><div><label>Welcome channel</label><select name="welcome_channel_id">'
+                    f'{self.channel_options(guild, g("welcome_channel_id", DEFAULT_CHANNEL_ID), none_label="(system channel)")}</select></div>'
+                    f'<div><label>Rules channel</label><select name="rules_channel_id">'
+                    f'{self.channel_options(guild, g("rules_channel_id"), none_label="(auto-detect)")}</select></div></div>'
+                    f'<label>Autoroles <small>· given to everyone who joins · ctrl/cmd-click for several</small></label>'
+                    f'<select name="autorole_ids" multiple>{self.role_options(guild, g("autorole_ids", DEFAULT_AUTOROLES))}</select>')
+        if section == "jail":
+            return (f'<div class="row"><div><label>Jail role</label><select name="jail_role_id">'
+                    f'{self.role_options(guild, [g("jail_role_id")] if g("jail_role_id") else [], none_label="(create automatically)")}'
+                    f'</select></div><div><label>Jail channel</label><select name="jail_channel_id">'
+                    f'{self.channel_options(guild, g("jail_channel_id"), none_label="(create #jail)")}</select></div></div>'
+                    f'<p class="note">If you pick your own role, make sure it can\'t see other channels. '
+                    f'Leaving it automatic lets the bot set that up.</p>')
+        if section == "feedback":
+            from modules.feedback import DEFAULT_CATEGORY_ID
+            return (f'<label>Feedback category <small>· new feedback channels go here</small></label>'
+                    f'<select name="feedback_category_id">{self.channel_options(guild, g("feedback_category_id", DEFAULT_CATEGORY_ID), "category", "(none)")}</select>'
+                    f'<div class="row"><div><label>Media log</label><select name="feedback_media_channel_id">'
+                    f'{self.channel_options(guild, g("feedback_media_channel_id"), none_label="(create #feedback-media)")}</select></div>'
+                    f'<div><label>Transcript log</label><select name="feedback_log_channel_id">'
+                    f'{self.channel_options(guild, g("feedback_log_channel_id"), none_label="(create #feedback-logs)")}</select></div></div>')
+        if section == "access":
+            grants = g("dash_roles", {})
+            rows = []
+            for key, label, perm, desc in SECTIONS:
+                if key == "access":
+                    continue
+                rows.append(f'<label>{esc(label)} <small>· always open to people with {esc(perm_label(perm))}</small></label>'
+                            f'<select name="grant_{key}" multiple>{self.role_options(guild, grants.get(key, []))}</select>')
+            return ('<p class="note">Give extra roles access to single sections. Admins always see everything.</p>'
+                    + "".join(rows))
+        return ""
+
+    async def settings_page(self, request: web.Request, flash: str = ""):
+        section = request.match_info["section"]
+        if section not in SECTION or section in ("cases", "warnings", "transcripts", "stats", "status"):
+            raise web.HTTPNotFound()
+        sess, guild, member = self.context(request, section)
+        _, label, _, desc = SECTION[section]
+        note = f'<div class="card flash">{esc(flash)}</div>' if flash else ""
+        body = (f'<h1>{esc(label)}</h1><p class="sub">{esc(desc)}</p>{note}<form method="post" class="card">'
+                f'{self.csrf_input(sess)}{self.settings_form(section, guild, sess)}'
+                f'<div style="margin-top:18px"><button>Save</button></div></form>')
+        return self.page(label, body, sess, guild, member, section)
+
+    async def settings_save(self, request: web.Request):
+        section = request.match_info["section"]
+        if section not in SECTION:
+            raise web.HTTPNotFound()
+        sess, guild, member = self.context(request, section)
+        data = await self.form(request, sess)
+
+        def channel(name, kind="text"):
+            v = data.get(name, "")
+            if not v.isdigit():
+                return None
+            ch = guild.get_channel(int(v))
+            ok = isinstance(ch, discord.CategoryChannel) if kind == "category" else isinstance(ch, discord.TextChannel)
+            return ch.id if ok else None
+
+        def roles(name):
+            return [int(v) for v in data.getall(name, []) if v.isdigit() and guild.get_role(int(v))]
+
+        if section == "general":
+            prefix = data.get("prefix", "").strip()
+            if not (1 <= len(prefix) <= 5) or " " in prefix:
+                prefix = os.getenv("PREFIX", "!")
+            on = set(data.getall("mod", []))
+            save_settings(guild.id, {"prefix": prefix,
+                                     "disabled_modules": [m for m in self.toggleable_modules() if m not in on]})
+        elif section == "logging":
+            save_settings(guild.id, {"log_channel_id": channel("log_channel_id")})
+        elif section == "welcome":
+            save_settings(guild.id, {"welcome_enabled": data.get("welcome_enabled") == "1",
+                                     "welcome_channel_id": channel("welcome_channel_id"),
+                                     "rules_channel_id": channel("rules_channel_id"),
+                                     "autorole_ids": roles("autorole_ids")})
+        elif section == "jail":
+            r = roles("jail_role_id")
+            save_settings(guild.id, {"jail_role_id": r[0] if r else None, "jail_channel_id": channel("jail_channel_id")})
+        elif section == "feedback":
+            save_settings(guild.id, {"feedback_category_id": channel("feedback_category_id", "category"),
+                                     "feedback_media_channel_id": channel("feedback_media_channel_id"),
+                                     "feedback_log_channel_id": channel("feedback_log_channel_id")})
+        elif section == "access":
+            save_settings(guild.id, {"dash_roles": {key: roles(f"grant_{key}") for key, *_ in SECTIONS
+                                                    if key != "access"}})
+        log.info("%s changed %s settings in %s", sess["name"], section, guild.name)
+        return await self.settings_page(request, flash="Saved.")
+
+    # ---------- cases ----------
+    def user_label(self, uid: int) -> str:
+        u = self.bot.get_user(uid)
+        return f'{esc(str(u)) if u else "unknown"} <span class="note mono">{uid}</span>'
+
+    async def cases(self, request: web.Request):
+        sess, guild, member = self.context(request, "cases")
+        q, action = request.query.get("q", "").strip(), request.query.get("action", "")
+        page = max(1, int(request.query.get("page", "1") or 1)) if request.query.get("page", "1").isdigit() else 1
+        where, args = ["guild_id=?"], [guild.id]
+        if q.isdigit():
+            where.append("(user_id=? OR mod_id=? OR num=?)")
+            args += [int(q), int(q), int(q)]
+        elif q:
+            ids = [m.id for m in guild.members if q.lower() in str(m).lower() or q.lower() in m.display_name.lower()]
+            where.append(f"(reason LIKE ? OR user_id IN ({','.join('?' * len(ids)) or 'NULL'}))")
+            args += [f"%{q}%"] + ids
+        if action in ACTION_NAMES:
+            where.append("action=?")
+            args.append(action)
+        rows = db.execute(f"SELECT * FROM cases WHERE {' AND '.join(where)} ORDER BY num DESC LIMIT 51 OFFSET ?",
+                          args + [(page - 1) * 50]).fetchall()
+        is_admin = member.guild_permissions.administrator
+        trs = []
+        for r in rows[:50]:
+            dur = fmt_duration(r["duration"]) if r["duration"] else ""
+            delete = (f'<form method="post" action="/g/{guild.id}/cases/{r["num"]}/delete" style="display:inline" '
+                      f'onsubmit="return confirm(\'Delete case {r["num"]}?\')">{self.csrf_input(sess)}'
+                      f'<button class="danger small">Delete</button></form>') if is_admin else ""
+            trs.append(
+                f'<tr><td class="mono">#{r["num"]}</td><td><span class="pill">{esc(ACTION_NAMES.get(r["action"], r["action"]))}</span>'
+                f'<br><small class="note">{esc(dur)}</small></td><td>{self.user_label(r["user_id"])}</td>'
+                f'<td>{self.user_label(r["mod_id"])}</td><td style="min-width:240px">'
+                f'<form method="post" action="/g/{guild.id}/cases/{r["num"]}/reason" class="row" style="gap:6px">'
+                f'{self.csrf_input(sess)}<input type="text" name="reason" value="{esc(r["reason"])}">'
+                f'<button class="ghost small" style="flex:0">Save</button></form></td>'
+                f'<td>{when(r["created_at"])}<br>{delete}</td></tr>')
+        opts = '<option value="">all actions</option>' + "".join(
+            f'<option value="{k}"{" selected" if k == action else ""}>{v}</option>' for k, v in ACTION_NAMES.items())
+        nav = ""
+        base = f"/g/{guild.id}/cases?" + urlencode({"q": q, "action": action})
+        if page > 1:
+            nav += f'<a class="btn ghost" href="{esc(base)}&page={page - 1}">Newer</a> '
+        if len(rows) > 50:
+            nav += f'<a class="btn ghost" href="{esc(base)}&page={page + 1}">Older</a>'
+        body = (f'<h1>Cases</h1><p class="sub">Every moderation action. Search by name, ID, case number or reason.</p>'
+                f'<form class="card row" method="get"><input type="text" name="q" placeholder="Search" value="{esc(q)}">'
+                f'<select name="action">{opts}</select><button style="flex:0">Search</button></form>'
+                f'<div class="card" style="overflow:auto"><table><tr><th>Case</th><th>Action</th><th>User</th><th>Moderator</th>'
+                f'<th>Reason</th><th>When</th></tr>{"".join(trs) or "<tr><td colspan=6 class=note>No cases.</td></tr>"}'
+                f'</table></div>{nav}')
+        return self.page("Cases", body, sess, guild, member, "cases")
+
+    async def case_reason(self, request: web.Request):
+        sess, guild, member = self.context(request, "cases")
+        data = await self.form(request, sess)
+        reason = str(data.get("reason", "")).strip()[:1000] or "No reason given"
+        db.execute("UPDATE cases SET reason=? WHERE guild_id=? AND num=?",
+                   (reason, guild.id, int(request.match_info["num"])))
+        db.commit()
+        raise web.HTTPFound(request.headers.get("Referer") or f"/g/{guild.id}/cases")
+
+    async def case_delete(self, request: web.Request):
+        sess, guild, member = self.context(request, "cases")
+        await self.form(request, sess)
+        if not member.guild_permissions.administrator:
+            raise web.HTTPForbidden(text="Only admins can delete cases.")
+        db.execute("DELETE FROM cases WHERE guild_id=? AND num=?", (guild.id, int(request.match_info["num"])))
+        db.commit()
+        raise web.HTTPFound(f"/g/{guild.id}/cases")
+
+    # ---------- warnings ----------
+    async def warnings(self, request: web.Request):
+        sess, guild, member = self.context(request, "warnings")
+        q = request.query.get("q", "").strip()
+        if q.isdigit():
+            rows = db.execute("SELECT * FROM warnings WHERE guild_id=? AND user_id=? ORDER BY id DESC LIMIT 200",
+                              (guild.id, int(q))).fetchall()
+        else:
+            rows = db.execute("SELECT * FROM warnings WHERE guild_id=? ORDER BY id DESC LIMIT 200", (guild.id,)).fetchall()
+            if q:
+                rows = [r for r in rows if q.lower() in r["reason"].lower()
+                        or q.lower() in str(self.bot.get_user(r["user_id"]) or "").lower()]
+        trs = "".join(
+            f'<tr><td class="mono">{r["id"]}</td><td>{self.user_label(r["user_id"])}</td><td>{esc(r["reason"])}</td>'
+            f'<td>{self.user_label(r["mod_id"])}</td><td>{when(r["created_at"])}</td><td>'
+            f'<form method="post" action="/g/{guild.id}/warnings/{r["id"]}/delete" onsubmit="return confirm(\'Delete?\')">'
+            f'{self.csrf_input(sess)}<button class="danger small">Delete</button></form></td></tr>' for r in rows)
+        body = (f'<h1>Warnings</h1><p class="sub">Newest first.</p><form class="card row" method="get">'
+                f'<input type="text" name="q" placeholder="User ID, name or reason" value="{esc(q)}">'
+                f'<button style="flex:0">Search</button></form><div class="card" style="overflow:auto"><table>'
+                f'<tr><th>ID</th><th>User</th><th>Reason</th><th>By</th><th>When</th><th></th></tr>'
+                f'{trs or "<tr><td colspan=6 class=note>No warnings.</td></tr>"}</table></div>')
+        return self.page("Warnings", body, sess, guild, member, "warnings")
+
+    async def warning_delete(self, request: web.Request):
+        sess, guild, member = self.context(request, "warnings")
+        await self.form(request, sess)
+        db.execute("DELETE FROM warnings WHERE guild_id=? AND id=?", (guild.id, int(request.match_info["wid"])))
+        db.commit()
+        raise web.HTTPFound(f"/g/{guild.id}/warnings")
+
+    # ---------- transcripts ----------
+    async def transcripts(self, request: web.Request):
+        sess, guild, member = self.context(request, "transcripts")
+        kind = request.query.get("kind", "")
+        if kind in ("jail", "feedback"):
+            rows = db.execute("SELECT id, kind, title, created_at FROM transcripts WHERE guild_id=? AND kind=? "
+                              "ORDER BY id DESC LIMIT 200", (guild.id, kind)).fetchall()
+        else:
+            rows = db.execute("SELECT id, kind, title, created_at FROM transcripts WHERE guild_id=? "
+                              "ORDER BY id DESC LIMIT 200", (guild.id,)).fetchall()
+        tabs = " ".join(f'<a class="btn {"" if kind == k else "ghost"}" href="?kind={k}">{label}</a>'
+                        for k, label in (("", "All"), ("jail", "Jail"), ("feedback", "Feedback")))
+        trs = "".join(f'<tr><td><span class="pill">{esc(r["kind"])}</span></td><td><a href="/g/{guild.id}/transcripts/'
+                      f'{r["id"]}">{esc(r["title"])}</a></td><td>{when(r["created_at"])}</td></tr>' for r in rows)
+        body = (f'<h1>Transcripts</h1><p class="sub">Closed jail and feedback conversations. Media is in the log '
+                f'channels, linked from each transcript.</p><p>{tabs}</p><div class="card"><table><tr><th>Type</th>'
+                f'<th>Title</th><th>Closed</th></tr>{trs or "<tr><td colspan=3 class=note>Nothing yet.</td></tr>"}</table></div>')
+        return self.page("Transcripts", body, sess, guild, member, "transcripts")
+
+    async def transcript(self, request: web.Request):
+        sess, guild, member = self.context(request, "transcripts")
+        r = db.execute("SELECT * FROM transcripts WHERE guild_id=? AND id=?",
+                       (guild.id, int(request.match_info["tid"]))).fetchone()
+        if r is None:
+            raise web.HTTPNotFound()
+        link = (f'<a class="btn ghost" href="{esc(r["log_url"])}" target="_blank" rel="noopener">Open in Discord '
+                f'(with media)</a>') if r["log_url"] else ""
+        body = (f'<p><a class="note" href="/g/{guild.id}/transcripts">← Transcripts</a></p><h1>{esc(r["title"])}</h1>'
+                f'<p class="sub">{when(r["created_at"])}</p><p>{link}</p><div class="card"><pre class="tx">'
+                f'{esc(r["body"])}</pre></div>')
+        return self.page("Transcript", body, sess, guild, member, "transcripts")
+
+    # ---------- stats ----------
+    async def stats(self, request: web.Request):
+        sess, guild, member = self.context(request, "stats")
+        today = datetime.now(timezone.utc).date()
+        days = [(today - timedelta(days=i)).isoformat() for i in range(29, -1, -1)]
+        start = int(datetime.combine(today - timedelta(days=29), datetime.min.time(), timezone.utc).timestamp())
+        daily = {r["day"]: r for r in db.execute("SELECT * FROM daily_stats WHERE guild_id=? AND day>=?",
+                                                 (guild.id, days[0]))}
+        col = lambda name: [daily[d][name] if d in daily else 0 for d in days]  # noqa: E731
+
+        def per_day(sql, args):
+            counts = defaultdict(int)
+            for (ts,) in db.execute(sql, args):
+                counts[datetime.fromtimestamp(ts, timezone.utc).date().isoformat()] += 1
+            return [counts[d] for d in days]
+
+        mod = per_day("SELECT created_at FROM cases WHERE guild_id=? AND created_at>=?", (guild.id, start))
+        try:
+            fb = per_day("SELECT opened_at FROM feedback_sessions WHERE guild_id=? AND opened_at>=?", (guild.id, start))
+        except Exception:
+            fb = [0] * len(days)
+        actions = db.execute("SELECT action, COUNT(*) c FROM cases WHERE guild_id=? AND created_at>=? GROUP BY action "
+                             "ORDER BY c DESC", (guild.id, start)).fetchall()
+        top_mods = db.execute("SELECT mod_id, COUNT(*) c FROM cases WHERE guild_id=? AND created_at>=? GROUP BY mod_id "
+                              "ORDER BY c DESC LIMIT 5", (guild.id, start)).fetchall()
+        joins, leaves, msgs = col("joins"), col("leaves"), col("messages")
+        totals = (f'<div class="grid" style="margin-bottom:8px">'
+                  f'<div class="card"><div class="num">{sum(joins)}</div><small class="note">joins</small></div>'
+                  f'<div class="card"><div class="num">{sum(leaves)}</div><small class="note">leaves</small></div>'
+                  f'<div class="card"><div class="num">{sum(msgs):,}</div><small class="note">messages</small></div>'
+                  f'<div class="card"><div class="num">{sum(mod)}</div><small class="note">mod actions</small></div></div>')
+        breakdown = "".join(f'<tr><td>{esc(ACTION_NAMES.get(a["action"], a["action"]))}</td><td>{a["c"]}</td></tr>'
+                            for a in actions) or "<tr><td class=note>None</td></tr>"
+        mods = "".join(f'<tr><td>{self.user_label(m["mod_id"])}</td><td>{m["c"]}</td></tr>'
+                       for m in top_mods) or "<tr><td class=note>None</td></tr>"
+        body = (f'<h1>Stats</h1><p class="sub">Last 30 days (UTC). Joins, leaves and messages are counted from '
+                f'when the dashboard was installed.</p>{totals}'
+                f'<h2>Members</h2><div class="card">{bar_chart(days, [("joins", "#47e6a0", joins), ("leaves", "#ff5f6d", leaves)])}</div>'
+                f'<h2>Messages</h2><div class="card">{bar_chart(days, [("messages", "#3fb5ff", msgs)])}</div>'
+                f'<h2>Moderation & feedback</h2><div class="card">'
+                f'{bar_chart(days, [("mod actions", "#a66bff", mod), ("feedback opened", "#ffc371", fb)])}</div>'
+                f'<div class="row"><div class="card"><b>Actions</b><table>{breakdown}</table></div>'
+                f'<div class="card"><b>Most active moderators</b><table>{mods}</table></div></div>')
+        return self.page("Stats", body, sess, guild, member, "stats")
+
+    # ---------- bot status ----------
+    async def status(self, request: web.Request):
+        sess, guild, member = self.context(request, "status")
+        try:
+            version = subprocess.run(["git", "log", "-1", "--format=%h · %s · %cr"], capture_output=True,
+                                     text=True, timeout=5).stdout.strip() or "unknown"
+        except Exception:
+            version = "unknown"
+        from modules.core import _meminfo, _read
+        mem = _meminfo()
+        total, avail = mem.get("MemTotal", 0), mem.get("MemAvailable", 0)
+        osr = dict(l.split("=", 1) for l in _read("/etc/os-release").splitlines() if "=" in l)
+        disk = shutil.disk_usage("/")
+        rss = next((int(l.split()[1]) * 1024 for l in _read("/proc/self/status").splitlines()
+                    if l.startswith("VmRSS")), 0)
+        rows = [
+            ("Status", '<span class="ok">online</span>'), ("Version", esc(version)),
+            ("Bot uptime", fmt_duration(int(time.time() - self.started))),
+            ("Latency", f"{round(self.bot.latency * 1000)} ms"), ("Servers", str(len(self.bot.guilds))),
+            ("OS", esc(osr.get("PRETTY_NAME", platform.system()).strip('"'))),
+            ("Host", esc(_read("/sys/class/dmi/id/product_name").strip() or "unknown")),
+            ("Memory", f"{(total - avail) / 1048576:.0f} / {total / 1048576:.0f} MiB" if total else "-"),
+            ("Bot RAM", f"{rss / 1048576:.0f} MiB"),
+            ("Disk", f"{disk.used / 1e9:.1f} / {disk.total / 1e9:.1f} GB"),
+            ("Python", f"{platform.python_version()} · discord.py {discord.__version__}"),
+        ]
+        table = "".join(f"<tr><th>{k}</th><td>{v}</td></tr>" for k, v in rows)
+        restart = ""
+        if member.guild_permissions.administrator:
+            restart = (f'<form method="post" action="/g/{guild.id}/status/restart" class="card" '
+                       f'onsubmit="return confirm(\'Restart the bot? It is back in about 10 seconds.\')">'
+                       f'{self.csrf_input(sess)}<b>Restart</b><p class="note">Takes the bot offline for ~10 seconds.</p>'
+                       f'<button class="danger">Restart bot</button></form>')
+        body = (f'<h1>Bot</h1><p class="sub">Updates from GitHub install themselves every 2 minutes.</p>'
+                f'<div class="card"><table>{table}</table></div>{restart}')
+        return self.page("Bot", body, sess, guild, member, "status")
+
+    async def restart(self, request: web.Request):
+        sess, guild, member = self.context(request, "status")
+        await self.form(request, sess)
+        if not member.guild_permissions.administrator:
+            raise web.HTTPForbidden(text="Only admins can restart the bot.")
+        log.warning("Restart requested from the dashboard by %s", sess["name"])
+
+        async def later():
+            await asyncio.sleep(1)
+            await self.bot.close()  # systemd starts it again
+
+        asyncio.create_task(later())
+        body = ('<div class="card"><h1>Restarting…</h1><p class="sub">Give it about 10 seconds.</p>'
+                f'<a class="btn ghost" href="/g/{guild.id}/status">Back</a></div>')
+        return self.page("Restarting", body, sess, guild, member, "status")
+
+
+async def setup(bot: commands.Bot):
+    await bot.add_cog(Dashboard(bot))
