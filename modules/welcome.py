@@ -1,4 +1,5 @@
 """Welcome module: greets new members, points them to the rules and gives them the autorole."""
+import asyncio
 import logging
 import pathlib
 from typing import Optional
@@ -18,7 +19,12 @@ GREEN = discord.Colour(0x3BA55C)
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 REPO_IMAGE = ROOT / "assets" / "welcome.png"      # permanent copy in the repo (preferred)
 CACHED_IMAGE = ROOT / "data" / "welcome.png"      # downloaded copy, survives restarts
-# Discord CDN links expire; the bot downloads this once and keeps the file
+# the banner lives as an attachment in #others-important; the bot finds that message itself and
+# downloads the file through Discord (pasted CDN links expire, this doesn't)
+IMAGE_CHANNEL_ID = 1495527690436870238
+IMAGE_ATTACHMENT_ID = 1495536199719194786
+IMAGE_FILENAME = "Cipher_2.png"
+# last resort if the message can't be found (expires 2026-12-09)
 IMAGE_URL = ("https://media.discordapp.net/attachments/1495527690436870238/1495536199719194786/Cipher_2.png"
              "?ex=6b191edf&is=6b17cd5f&hm=019272fb23ce8fd5c7960aab38f1982cc828b82e8789866695f56585025fa7f9"
              "&format=png&width=2048&height=796")
@@ -74,7 +80,25 @@ class Welcome(commands.Cog, name="Welcome"):
 
     async def cog_load(self):
         if image_path() is None:
-            await self.download_image()
+            asyncio.create_task(self.fetch_image())
+
+    async def fetch_image(self):
+        """Gets the banner from the original message in #others-important."""
+        await self.bot.wait_until_ready()
+        channel = self.bot.get_channel(IMAGE_CHANNEL_ID)
+        if channel is not None:
+            try:
+                async for msg in channel.history(limit=1000):
+                    for a in msg.attachments:
+                        if a.id == IMAGE_ATTACHMENT_ID or a.filename == IMAGE_FILENAME:
+                            CACHED_IMAGE.parent.mkdir(parents=True, exist_ok=True)
+                            await a.save(CACHED_IMAGE)
+                            log.info("Welcome image saved from #%s", channel.name)
+                            return
+            except discord.HTTPException:
+                log.exception("Couldn't read the welcome image channel")
+        log.warning("Welcome image message not found, trying the old link")
+        await self.download_image()
 
     async def download_image(self):
         try:
@@ -128,7 +152,8 @@ class Welcome(commands.Cog, name="Welcome"):
         where = welcome_channel(ctx.guild)
         note = f"-# preview · real ones go to {where.mention}" if where else "-# preview · no welcome channel found"
         if file is None:
-            note += " · welcome image missing"
+            note += " · welcome image missing, fetching it now"
+            asyncio.create_task(self.fetch_image())
         kwargs = {"file": file} if file else {}
         await ctx.send(content=note, embed=e, **kwargs, allowed_mentions=discord.AllowedMentions.none())
 
