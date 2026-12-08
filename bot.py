@@ -22,10 +22,18 @@ intents.message_content = True  # needed for prefix commands like !warn
 intents.members = True           # needed to find members by name/mention
 
 
+async def get_prefix(bot: commands.Bot, message: discord.Message):
+    """Each server can set its own prefix in the dashboard."""
+    if message.guild is None:
+        return PREFIX
+    from modules._db import get_setting
+    return get_setting(message.guild.id, "prefix") or PREFIX
+
+
 class Bot(commands.Bot):
     def __init__(self):
         super().__init__(
-            command_prefix=PREFIX,
+            command_prefix=get_prefix,
             intents=intents,
             help_command=None,        # we use our own !commands
             case_insensitive=True,

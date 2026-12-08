@@ -32,6 +32,15 @@ db.executescript(
     CREATE TABLE IF NOT EXISTS tempbans (
         guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL, expires_at INTEGER NOT NULL,
         PRIMARY KEY (guild_id, user_id));
+    -- jail + feedback transcripts, readable in the dashboard
+    CREATE TABLE IF NOT EXISTS transcripts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, kind TEXT NOT NULL,
+        title TEXT NOT NULL, created_at INTEGER NOT NULL, body TEXT NOT NULL, log_url TEXT);
+    -- per-day counters for the stats page
+    CREATE TABLE IF NOT EXISTS daily_stats (
+        guild_id INTEGER NOT NULL, day TEXT NOT NULL, joins INTEGER NOT NULL DEFAULT 0,
+        leaves INTEGER NOT NULL DEFAULT 0, messages INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (guild_id, day));
     """
 )
 db.commit()
@@ -55,6 +64,28 @@ def set_setting(guild_id: int, key: str, value: Any) -> None:
         "ON CONFLICT(guild_id) DO UPDATE SET data=excluded.data",
         (guild_id, json.dumps(data)),
     )
+    db.commit()
+
+
+def module_enabled(guild_id: Optional[int], module: str) -> bool:
+    """Modules can be switched off per server in the dashboard."""
+    if guild_id is None:
+        return True
+    return module not in get_setting(guild_id, "disabled_modules", [])
+
+
+def save_transcript(guild_id: int, kind: str, title: str, body: str, log_url: Optional[str]) -> int:
+    cur = db.execute("INSERT INTO transcripts (guild_id, kind, title, created_at, body, log_url) VALUES (?,?,?,?,?,?)",
+                     (guild_id, kind, title, now(), body, log_url))
+    db.commit()
+    return cur.lastrowid
+
+
+def bump_stat(guild_id: int, column: str, amount: int = 1) -> None:
+    day = time.strftime("%Y-%m-%d", time.gmtime())
+    db.execute(f"INSERT INTO daily_stats (guild_id, day, {column}) VALUES (?,?,?) "
+               f"ON CONFLICT(guild_id, day) DO UPDATE SET {column}={column}+excluded.{column}",
+               (guild_id, day, amount))
     db.commit()
 
 
