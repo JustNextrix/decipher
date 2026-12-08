@@ -29,6 +29,7 @@ class Bot(commands.Bot):
             intents=intents,
             help_command=None,        # we use our own !commands
             case_insensitive=True,
+            max_messages=5000,        # remember more messages so deleted/edited ones can be logged
         )
 
     async def setup_hook(self):
