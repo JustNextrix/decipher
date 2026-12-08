@@ -6,7 +6,8 @@ from discord.ext import commands
 
 from modules._util import COLOR, fmt_duration, send_log
 
-LOGGED_MODULES = {"Moderation", "Jail"}
+LOGGED_MODULES = {"Moderation", "Jail", "Feedback", "Builder"}
+LOGGED_COMMANDS = {"announce"}
 
 
 def describe(value) -> str:
@@ -38,7 +39,8 @@ class ModLogs(commands.Cog, name="Logging"):
         self.bot = bot
 
     def should_log(self, ctx: commands.Context) -> bool:
-        return ctx.guild is not None and ctx.command is not None and ctx.command.cog_name in LOGGED_MODULES
+        return (ctx.guild is not None and ctx.command is not None and
+                (ctx.command.cog_name in LOGGED_MODULES or ctx.command.qualified_name in LOGGED_COMMANDS))
 
     def build(self, ctx: commands.Context, title: str) -> discord.Embed:
         embed = discord.Embed(title=title, color=COLOR, timestamp=discord.utils.utcnow())

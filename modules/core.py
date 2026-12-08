@@ -1,4 +1,4 @@
-"""Core module: !commands, !ping, !version, !system and global error handling."""
+"""Utility module: !commands, !ping, !announce, !version, !system and global error handling."""
 import logging
 import os
 import platform
@@ -40,8 +40,8 @@ def _mib(n: float) -> str:
     return f"{n / 1_048_576:.0f}"
 
 
-class Core(commands.Cog, name="Core"):
-    """Basic bot commands."""
+class Core(commands.Cog, name="Utility"):
+    """Diagnostics, help and announcements."""
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
@@ -72,7 +72,7 @@ class Core(commands.Cog, name="Core"):
             if not cmds:
                 continue
             lines = [f"`{prefix}{c.name}` {c.short_doc or ''}" for c in cmds]
-            chunk, first = "", True
+            chunk, first = (f"-# {cog.description}\n" if cog.description else ""), True
             for line in lines:  # split long modules over several fields
                 if len(chunk) + len(line) + 1 > FIELD_LIMIT:
                     e.add_field(name=f"{cog_name} module" + ("" if first else " (cont.)"), value=chunk, inline=False)
@@ -86,6 +86,20 @@ class Core(commands.Cog, name="Core"):
     @commands.command(help="Shows the bot's latency")
     async def ping(self, ctx: commands.Context):
         await ctx.send(embed=embed(f"`{round(self.bot.latency * 1000)} ms`"))
+
+    # ---------- !announce ----------
+    @commands.command(help="Posts a quick announcement", usage="<channel> <text>")
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    async def announce(self, ctx: commands.Context, channel: discord.TextChannel, *, text: str):
+        if not channel.permissions_for(ctx.author).send_messages:
+            return await ctx.send(embed=embed("You can't post in that channel."))
+        e = embed(text)
+        e.set_author(name=ctx.guild.name, icon_url=ctx.guild.icon.url if ctx.guild.icon else None)
+        await channel.send(embed=e, allowed_mentions=discord.AllowedMentions.none())
+        ctx.done = True
+        if channel != ctx.channel:
+            await ctx.send(embed=embed(f"Posted in {channel.mention}."))
 
     # ---------- !version ----------
     @commands.command(aliases=["about"], help="Shows which version of Decipher is running")
@@ -143,7 +157,7 @@ class Core(commands.Cog, name="Core"):
     # ---------- error handling for all modules ----------
     @commands.Cog.listener()
     async def on_command_error(self, ctx: commands.Context, error: commands.CommandError):
-        if isinstance(error, commands.CommandNotFound):
+        if isinstance(error, commands.CommandNotFound) or getattr(error, "handled", False):
             return
         usage = f"`{ctx.clean_prefix}{ctx.command.qualified_name} {usage_of(ctx.command)}`" if ctx.command else ""
 
