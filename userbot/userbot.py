@@ -33,6 +33,10 @@ TOKEN = os.getenv("USER_TOKEN")
 LLM_BASE_URL = os.getenv("LLM_BASE_URL", "https://api.groq.com/openai/v1").rstrip("/")
 LLM_API_KEY = os.getenv("LLM_API_KEY", "")
 LLM_MODEL = os.getenv("LLM_MODEL", "moonshotai/kimi-k2-instruct-0905")
+# backup models on the same API, used when the main one hits its free daily limit (each model has its own limit)
+LLM_FALLBACKS = [m for m in os.getenv(
+    "LLM_FALLBACKS", "llama-3.3-70b-versatile,openai/gpt-oss-120b,meta-llama/llama-4-maverick-17b-128e-instruct"
+).replace(" ", "").split(",") if m]
 LLM_TEMPERATURE = float(os.getenv("LLM_TEMPERATURE", "0.9"))
 # comma-separated group DM channel IDs; empty = every group DM the alt is in
 GROUP_IDS = {int(x) for x in os.getenv("GROUP_IDS", "").replace(" ", "").split(",") if x}
@@ -166,29 +170,40 @@ def build_messages(channel_id: int, me_id: int) -> list[dict]:
 
 # ---------------------------------------------------------------- LLM
 
-async def ask_llm(session: aiohttp.ClientSession, system: str, turns: list[dict]) -> str:
+async def ask_one(session: aiohttp.ClientSession, model: str, system: str, turns: list[dict]) -> str | None:
+    """One model. Returns None if that model is rate-limited, so the next one can be tried."""
     payload = {
-        "model": LLM_MODEL,
+        "model": model,
         "messages": [{"role": "system", "content": system}, *turns],
         "temperature": LLM_TEMPERATURE,
         "max_tokens": 600,
     }
     headers = {"Authorization": f"Bearer {LLM_API_KEY}", "Content-Type": "application/json"}
-    for attempt in range(3):
+    for attempt in range(2):
         async with session.post(f"{LLM_BASE_URL}/chat/completions", json=payload, headers=headers,
                                 timeout=aiohttp.ClientTimeout(total=90)) as r:
-            if r.status == 429 or r.status >= 500:
-                wait = 3 * (attempt + 1)
-                log.warning("LLM returned %s, retrying in %ss", r.status, wait)
-                await asyncio.sleep(wait)
-                continue
             data = await r.json(content_type=None)
+            if r.status == 429:
+                log.warning("%s is rate-limited (free tier limit hit)", model)
+                return None
+            if r.status >= 500:
+                await asyncio.sleep(3)
+                continue
             if r.status != 200:
-                raise RuntimeError(f"LLM error {r.status}: {data}")
+                log.error("%s error %s: %s", model, r.status, data)
+                return None
             text = data["choices"][0]["message"]["content"] or ""
             # some models think out loud in <think> blocks; never show that
             return re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip()
-    raise RuntimeError("LLM kept failing")
+    return None
+
+
+async def ask_llm(session: aiohttp.ClientSession, system: str, turns: list[dict]) -> str:
+    for model in [LLM_MODEL, *[m for m in LLM_FALLBACKS if m != LLM_MODEL]]:
+        reply = await ask_one(session, model, system, turns)
+        if reply is not None:
+            return reply
+    raise RuntimeError("every model is rate-limited or failing")
 
 # ---------------------------------------------------------------- discord
 

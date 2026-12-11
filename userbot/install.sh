@@ -23,14 +23,15 @@ fi
 if [ "$write_env" = 1 ]; then
     echo "==> Settings (input for secrets is hidden)"
     read -rsp "ALT account token: " USER_TOKEN </dev/tty; echo
-    echo "AI provider:  1) Groq (free tier, default)  2) Anthropic Claude (paid)  3) OpenRouter  4) other"
+    echo "AI provider:  1) Groq (FREE, default, get a key at console.groq.com)  2) Anthropic Claude (paid)  3) OpenRouter  4) other"
     read -rp "Pick 1-4 [1]: " p </dev/tty
     case "${p:-1}" in
-        2) BASE="https://api.anthropic.com/v1"; MODEL="claude-sonnet-5-5" ;;
-        3) BASE="https://openrouter.ai/api/v1"; MODEL="moonshotai/kimi-k2" ;;
+        2) BASE="https://api.anthropic.com/v1"; MODEL="claude-sonnet-5-5"; FALLBACKS="claude-haiku-5-5" ;;
+        3) BASE="https://openrouter.ai/api/v1"; MODEL="moonshotai/kimi-k2:free"; FALLBACKS="" ;;
         4) read -rp "Base URL (OpenAI-compatible, ends with /v1): " BASE </dev/tty
-           read -rp "Model name: " MODEL </dev/tty ;;
-        *) BASE="https://api.groq.com/openai/v1"; MODEL="moonshotai/kimi-k2-instruct-0905" ;;
+           read -rp "Model name: " MODEL </dev/tty; FALLBACKS="" ;;
+        *) BASE="https://api.groq.com/openai/v1"; MODEL="moonshotai/kimi-k2-instruct-0905"
+           FALLBACKS="llama-3.3-70b-versatile,openai/gpt-oss-120b,meta-llama/llama-4-maverick-17b-128e-instruct" ;;
     esac
     read -rp "Model [$MODEL]: " m </dev/tty; MODEL="${m:-$MODEL}"
     read -rsp "API key: " KEY </dev/tty; echo
@@ -40,6 +41,7 @@ USER_TOKEN=$USER_TOKEN
 LLM_BASE_URL=$BASE
 LLM_API_KEY=$KEY
 LLM_MODEL=$MODEL
+LLM_FALLBACKS=$FALLBACKS
 LLM_TEMPERATURE=0.9
 GROUP_IDS=$GROUPS
 TIMEZONE=Europe/Prague
