@@ -826,47 +826,110 @@ MESSAGES:
 """
 
 
+MERGE_PROMPT = """Below are several style guides, each written from a different period of the same
+friend group's Discord chat. Merge them into ONE style guide (max ~300 words, plain lines, no markdown
+headers) for a bot that should text exactly like one of them. Keep every concrete quoted phrase, slang
+word and running joke that appears in more than one part, or that seems characteristic. Where parts
+disagree, prefer the newest ones (they're listed oldest first). Write it as instructions.
+
+"""
+CHUNK_CHARS = 10000      # ~3k tokens per analysis call, inside free-tier limits
+STYLE_PARTS = 6          # slices of history to analyse
+STYLE_PAUSE = 65         # seconds between calls, so we don't hit tokens-per-minute limits
+learning: set[int] = set()
+
+
 async def learn_style(msg: discord.Message) -> None:
     cid = msg.channel.id
-    parts = msg.content.split()
-    limit = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 400
-    limit = max(50, min(limit, 2000))
-    await msg.channel.send(f"reading the last {limit} messages, gimme a sec")
-    lines = []
-    async for m in msg.channel.history(limit=limit):
-        if m.author.id == client.user.id or m.author.bot or not m.content.strip():
-            continue
-        if m.content.startswith("!"):
-            continue
-        lines.append(m.content.strip().replace("\n", " / ")[:200])
-    lines.reverse()
-    if len(lines) < 20:
-        await msg.channel.send(f"only found {len(lines)} usable messages, thats not enough to learn anything")
+    if cid in learning:
+        await msg.channel.send("already on it, chill")
         return
-    # stay inside free-tier token limits: newest messages first until ~14k characters
-    picked, total = [], 0
-    for line in reversed(lines):
-        if total + len(line) > 14000:
-            break
-        picked.append(line)
-        total += len(line) + 1
-    picked.reverse()
+    parts = msg.content.split()
+    limit = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 20000
+    learning.add(cid)
+    asyncio.create_task(_learn_style(msg.channel, max(50, min(limit, 50000))))
+
+
+async def _learn_style(channel, limit: int) -> None:
+    cid = channel.id
     try:
-        guide = await ask_llm(http, "You analyse texting styles. Answer only with the style guide.",
-                              [{"role": "user", "content": STYLE_PROMPT + "\n".join(picked)}], 0.4)
+        await channel.send("reading the whole chat history, this takes a few min")
+        lines = []
+        async for m in channel.history(limit=limit):
+            if m.author.id == client.user.id or m.author.bot or not m.content.strip() or m.content.startswith("!"):
+                continue
+            lines.append(m.content.strip().replace("\n", " / ")[:200])
+        lines.reverse()  # oldest first
+        if len(lines) < 20:
+            await channel.send(f"only found {len(lines)} usable messages, thats not enough to learn anything")
+            return
+
+        # cut history into blocks of ~CHUNK_CHARS (whole conversations stay together)
+        blocks, cur, size = [], [], 0
+        for line in lines:
+            cur.append(line)
+            size += len(line) + 1
+            if size >= CHUNK_CHARS:
+                blocks.append(cur)
+                cur, size = [], 0
+        if cur:
+            blocks.append(cur)
+        # pick STYLE_PARTS blocks spread evenly from oldest to newest (always include the newest)
+        if len(blocks) > STYLE_PARTS:
+            step = (len(blocks) - 1) / (STYLE_PARTS - 1)
+            blocks = [blocks[round(i * step)] for i in range(STYLE_PARTS)]
+        analysed = sum(len(b) for b in blocks)
+        eta = max(1, round(len(blocks) * STYLE_PAUSE / 60))
+        await channel.send(f"got {len(lines)} messages. analysing {len(blocks)} slices across the whole history, "
+                           f"~{eta} min")
+
+        guides = []
+        for i, block in enumerate(blocks):
+            if i:
+                await asyncio.sleep(STYLE_PAUSE)
+            try:
+                g = await ask_llm(http, "You analyse texting styles. Answer only with the style guide.",
+                                  [{"role": "user", "content": STYLE_PROMPT + "\n".join(block)}], 0.4)
+                guides.append(re.sub(r"<think>.*?</think>", "", g, flags=re.S).strip())
+                log.info("learnstyle: slice %d/%d done", i + 1, len(blocks))
+            except Exception:
+                log.exception("learnstyle slice %d failed", i + 1)
+
+        if not guides:
+            await channel.send("brain crashed while reading that, try again later")
+            return
+        if len(guides) == 1:
+            guide = guides[0]
+        else:
+            await asyncio.sleep(STYLE_PAUSE)
+            merged_input = "\n\n".join(f"PART {i + 1}:\n{g}" for i, g in enumerate(guides))
+            try:
+                guide = await ask_llm(http, "You merge texting style guides. Answer only with the merged guide.",
+                                      [{"role": "user", "content": MERGE_PROMPT + merged_input}], 0.3)
+                guide = re.sub(r"<think>.*?</think>", "", guide, flags=re.S).strip()
+            except Exception:
+                log.exception("learnstyle merge failed, keeping the newest slice")
+                guide = guides[-1]
+        guide = guide[:3500]
+
+        # real short messages as examples: some from everywhere, weighted towards recent
+        shorts = list(dict.fromkeys(l for l in lines if 2 <= len(l) <= 80))
+        recent = shorts[-400:]
+        sample = random.sample(recent, min(18, len(recent)))
+        older = [x for x in shorts[:-400] if x not in sample]
+        sample += random.sample(older, min(12, len(older)))
+        examples = "\n".join(f"- {l}" for l in sample)
+
+        db.execute("INSERT OR REPLACE INTO styles (channel_id, guide, examples, msg_count, updated_at) VALUES (?,?,?,?,?)",
+                   (cid, guide, examples, len(lines), int(time.time())))
+        db.commit()
+        log.info("learned style for %s from %d messages (%d analysed):\n%s", cid, len(lines), analysed, guide)
+        await channel.send(f"ok read all {len(lines)} messages. i talk like yall now, no going back")
     except Exception:
         log.exception("learnstyle failed")
-        await msg.channel.send("brain crashed while reading that, try again later or with fewer messages (!learnstyle 200)")
-        return
-    guide = re.sub(r"<think>.*?</think>", "", guide, flags=re.S).strip()[:3000]
-    # a few short real messages as examples of the feel
-    shorts = list(dict.fromkeys(l for l in picked if 2 <= len(l) <= 80))
-    examples = "\n".join(f"- {l}" for l in random.sample(shorts, min(25, len(shorts))))
-    db.execute("INSERT OR REPLACE INTO styles (channel_id, guide, examples, msg_count, updated_at) VALUES (?,?,?,?,?)",
-               (cid, guide, examples, len(picked), int(time.time())))
-    db.commit()
-    log.info("learned style for %s from %d messages:\n%s", cid, len(picked), guide)
-    await msg.channel.send(f"ok learned how yall talk from {len(picked)} messages. im one of you now")
+        await channel.send("something broke while learning, check the logs")
+    finally:
+        learning.discard(cid)
 
 
 async def fire_schedule(row: sqlite3.Row) -> None:
