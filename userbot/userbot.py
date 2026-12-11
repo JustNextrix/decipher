@@ -463,9 +463,13 @@ async def ask_one(session: aiohttp.ClientSession, model: str, system: str, turns
         "temperature": temperature,
         "max_tokens": 700,
     }
+    # hidden "thinking" makes replies slow and eats the free token budget; a chat reply doesn't need it
     if "gpt-oss" in model:
-        payload["reasoning_effort"] = "low"  # hidden thinking eats the free token budget
+        payload["reasoning_effort"] = "low"
+    elif "qwen" in model or "gemini" in model:
+        payload["reasoning_effort"] = "none"
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+    started = time.time()
     for attempt in range(3):
         async with session.post(f"{base_url}/chat/completions", json=payload, headers=headers,
                                 timeout=aiohttp.ClientTimeout(total=90)) as r:
@@ -485,6 +489,7 @@ async def ask_one(session: aiohttp.ClientSession, model: str, system: str, turns
             if r.status != 200:
                 log.error("%s error %s: %s", model, r.status, data)
                 return None
+            log.info("%s answered in %.1fs", model, time.time() - started)
             text = data["choices"][0]["message"]["content"] or ""
             # some models think out loud in <think> blocks; never show that
             return re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip()
@@ -801,7 +806,8 @@ async def send_human(channel, reply: str, replying_to=None) -> None:
         for i in range(0, len(part), 1900):
             chunk = part[i:i + 1900]
             async with channel.typing():
-                await asyncio.sleep(min(1.0 + len(chunk) / 25, 7) + random.uniform(0, 1.2))
+                # fast texter: ~0.5-3s per message
+                await asyncio.sleep(min(0.4 + len(chunk) / 60, 3) + random.uniform(0, 0.5))
             await channel.send(chunk)
 
 
@@ -1119,7 +1125,7 @@ async def on_message(msg: discord.Message):
 
 bursts: dict[tuple, list] = defaultdict(list)
 debounce_tasks: dict[tuple, asyncio.Task] = {}
-DEBOUNCE_SECS = float(os.getenv("DEBOUNCE_SECS", "3"))
+DEBOUNCE_SECS = float(os.getenv("DEBOUNCE_SECS", "1.5"))
 
 
 async def respond_after_pause(cid: tuple) -> None:
@@ -1139,6 +1145,7 @@ async def respond_after_pause(cid: tuple) -> None:
 async def respond(msgs: list) -> None:
     msg = msgs[-1]
     cid = msg.channel.id
+    t0 = time.time()
     wants_reminder = any(REMIND_RE.search(m.content) for m in msgs)
     images = []
     if vision_models:
@@ -1198,7 +1205,10 @@ async def respond(msgs: list) -> None:
             log.warning("model replied with no visible text (attempt %d): %r", attempt + 1, raw[:200])
             nudge += "\nYour last answer had no visible text. Write an actual chat message this time.\n"
         if reply:
+            thought = time.time() - t0
             await send_human(msg.channel, reply, replying_to=msg.author)
+            log.info("replied to %s: %.1fs thinking + %.1fs typing (+%.1fs pause before)",
+                     msg.author, thought, time.time() - t0 - thought, DEBOUNCE_SECS)
 
 
 @client.event
