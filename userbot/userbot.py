@@ -644,11 +644,24 @@ async def fire_schedule(row: sqlite3.Row) -> None:
         f"It's for: {'the whole chat' if not person else person.display_name}.\n"
         + (f"You're {late // 60} minutes late (you were offline), mention it casually.\n" if late > 600 else "")
         + "Write that message now, in character, like a friend who remembered. Don't mention 'scheduled' "
-          "or tags. Don't add a <heat> tag.\n"
+          "or tags. Don't add a <heat> or <schedule> tag (that would create the reminder again).\n"
     )
+    set_at = datetime.fromtimestamp(row["created_at"], TIMEZONE).strftime("%H:%M")
+    now_s = datetime.now(TIMEZONE).strftime("%H:%M")
+    cue = (
+        f"[{now_s} - TIME'S UP. This is NOT a new request. Back at {set_at} you promised a reminder "
+        f"and already confirmed it. Now DELIVER it: \"{row['text']}\". "
+        f"Say the actual thing (e.g. \"yo, pizza. now.\"), don't confirm or promise again, "
+        f"don't say you'll remind anyone. If the note is vague, just say they asked you to remind them now.]"
+    )
+    turns = build_messages(cid, client.user.id)
+    if turns and turns[-1]["role"] == "user":
+        turns[-1]["content"] += "\n" + cue
+    else:
+        turns.append({"role": "user", "content": cue})
     try:
-        raw = await ask_llm(http, system, build_messages(cid, client.user.id) or
-                            [{"role": "user", "content": "(no recent messages)"}], LLM_TEMPERATURE)
+        raw = await ask_llm(http, system, turns, LLM_TEMPERATURE)
+        raw = SCHEDULE_RE.sub("", raw)  # delivering a reminder must never re-create it
         text = apply_memory_tags(cid, raw, row["user_id"])
     except Exception:
         log.exception("schedule #%d: LLM failed, sending the note as-is", row["id"])
