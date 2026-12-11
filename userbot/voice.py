@@ -207,7 +207,7 @@ async def handle_command(msg: discord.Message) -> bool:
         await s.start()
     except Exception as e:
         log.exception("couldn't join the call")
-        await msg.channel.send(f"couldnt join, something broke ({type(e).__name__})")
+        await msg.channel.send(f"couldnt join, something broke ({type(e).__name__}: {str(e)[:150]})")
         sessions.pop(cid, None)
     return True
 
