@@ -806,10 +806,45 @@ async def on_message(msg: discord.Message):
     if not tagged:
         return
 
-    wants_reminder = bool(REMIND_RE.search(msg.content))
-    images = await collect_images(msg) if vision_models else []
+    # wait a moment: if they send more (picture, then text...), answer the whole burst once
+    key = (cid, msg.author.id)  # per person, so two people tagging at once both get answers
+    bursts[key].append(msg)
+    if key in debounce_tasks:
+        debounce_tasks[key].cancel()
+    debounce_tasks[key] = asyncio.create_task(respond_after_pause(key))
+
+
+bursts: dict[tuple, list] = defaultdict(list)
+debounce_tasks: dict[tuple, asyncio.Task] = {}
+DEBOUNCE_SECS = float(os.getenv("DEBOUNCE_SECS", "3"))
+
+
+async def respond_after_pause(cid: tuple) -> None:
+    try:
+        await asyncio.sleep(DEBOUNCE_SECS)
+    except asyncio.CancelledError:
+        return  # another message came in; that one's task takes over
+    debounce_tasks.pop(cid, None)
+    msgs = bursts.pop(cid, [])
+    if msgs:
+        try:
+            await respond(msgs)
+        except Exception:
+            log.exception("reply failed")
+
+
+async def respond(msgs: list) -> None:
+    msg = msgs[-1]
+    cid = msg.channel.id
+    wants_reminder = any(REMIND_RE.search(m.content) for m in msgs)
+    images = []
+    if vision_models:
+        for m in msgs:
+            images += await collect_images(m)
+        images = images[:MAX_IMAGES]
     if images:
         log.info("seeing %d image(s) from %s", len(images), msg.author)
+    has_unseen_image = not images and any(image_attachments(m) for m in msgs)
     async with locks[cid]:  # one reply at a time per group; tags queue up
         reply = ""
         nudge = ""
@@ -831,7 +866,11 @@ async def on_message(msg: discord.Message):
                     except Exception:
                         log.warning("vision models failed, answering without seeing the image")
                 if raw is None:
-                    raw = await ask_llm(http, build_system(cid, msg.author) + nudge, turns, heat_temperature(cid))
+                    extra = ("\nSomeone sent an image but it didn't load for you. Say that in one short casual line "
+                             "(no excuses about eyes/modules), and react to the rest of the message.\n"
+                             if images or has_unseen_image else "")
+                    raw = await ask_llm(http, build_system(cid, msg.author) + nudge + extra, turns,
+                                        heat_temperature(cid))
             except Exception:
                 log.exception("LLM call failed")
                 reply = random.choice(["brain.exe stopped responding, try again in a sec",
