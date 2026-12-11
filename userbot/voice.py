@@ -237,13 +237,23 @@ class VoiceSession:
         log.info("joining call in %s (call object: %r, people in call: %s)", self.cid, call,
                  list(getattr(call, "voice_states", {}) or {}))
         debug_logging(True)
+        # leftovers from a previous attempt make the library refuse with "Already connected"
+        for old in list(getattr(ub.client, "voice_clients", []) or []):
+            try:
+                log.info("disconnecting leftover voice connection first")
+                await old.disconnect(force=True)
+            except Exception:
+                pass
+        kwargs = {"cls": nv.VoiceClient, "timeout": 45}
+        if isinstance(self.channel, (discord.GroupChannel, discord.DMChannel)):
+            kwargs["ring"] = False  # joining must NEVER ring everyone's phones
         try:
-            kwargs = {"cls": nv.VoiceClient, "timeout": 45}
-            if isinstance(self.channel, (discord.GroupChannel, discord.DMChannel)):
-                kwargs["ring"] = False  # joining must NEVER ring everyone's phones
             self.vc = await self.channel.connect(**kwargs)
-        finally:
+        except Exception:
+            log.exception("connect failed")
             debug_logging(False)
+            raise
+        # detailed logs stay on while in the call: the encryption key exchange keeps happening
         # raw Opus in, we decode per speaker ourselves: a bad packet gets skipped instead of
         # crashing the library's receive loop (which made it deaf)
         self.vc.listen(nv.BasicSink(self._on_packet, media_types=["audio"]))
