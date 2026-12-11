@@ -604,9 +604,13 @@ def add_pings(channel, text: str) -> str:
     return re.sub(r"@+(<@\d+>)", r"\1", text)
 
 
-async def send_human(channel, reply: str) -> None:
+async def send_human(channel, reply: str, replying_to=None) -> None:
     """Send like a person texts: typing first, long replies split on blank lines."""
     reply = add_pings(channel, reply)
+    if replying_to is not None:
+        # never ping the person it's answering - they're already in the conversation
+        reply = re.sub(rf"\s*<@!?{replying_to.id}>\s*", f" {replying_to.display_name} ", reply)
+        reply = re.sub(r"[ \t]{2,}", " ", reply).strip()
     parts = [p.strip() for p in re.split(r"\n\s*\n", reply) if p.strip()]
     if len(parts) > 3:
         parts = parts[:2] + ["\n\n".join(parts[2:])]
@@ -751,7 +755,7 @@ async def on_message(msg: discord.Message):
             log.warning("model replied with no visible text (attempt %d): %r", attempt + 1, raw[:200])
             nudge += "\nYour last answer had no visible text. Write an actual chat message this time.\n"
         if reply:
-            await send_human(msg.channel, reply)
+            await send_human(msg.channel, reply, replying_to=msg.author)
 
 
 @client.event
