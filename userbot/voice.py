@@ -68,9 +68,49 @@ ub = None  # the main userbot module, set by setup()
 sessions: dict[int, "VoiceSession"] = {}
 
 
+def _installed(pkg: str) -> bool:
+    try:
+        import importlib.metadata as md
+        md.version(pkg)
+        return True
+    except Exception:
+        return False
+
+
+class _VoiceEventsOnly(logging.Filter):
+    """Let only voice-related gateway events through (the gateway debug log is very chatty)."""
+    def filter(self, record: logging.LogRecord) -> bool:
+        msg = record.getMessage()
+        return "VOICE" in msg or "voice" in msg or "CALL" in msg
+
+
+def debug_logging(on: bool) -> None:
+    """Detailed logs while joining a call, to see what Discord answers."""
+    level = logging.DEBUG if on else logging.INFO
+    for name in ("discord.voice_state", "discord.state", "discord.ext.native_voice"):
+        logging.getLogger(name).setLevel(level)
+    gw = logging.getLogger("discord.gateway")
+    if on:
+        gw.setLevel(logging.DEBUG)
+        gw.addFilter(_gw_filter)
+    else:
+        gw.setLevel(logging.INFO)
+        gw.removeFilter(_gw_filter)
+
+
+_gw_filter = _VoiceEventsOnly()
+
+
 def setup(main_module) -> None:
     global ub
     ub = main_module
+    try:
+        import importlib.metadata as md
+        versions = {p: md.version(p) for p in ("discord.py-self", "discord-native-voice", "davey", "edge-tts")
+                    if _installed(p)}
+    except Exception:
+        versions = {}
+    log.info("voice libs: %s", versions or "unknown")
     if nv is None:
         log.warning("voice disabled, couldn't load discord-native-voice: %s", VOICE_IMPORT_ERROR)
     elif audioop is None:
@@ -141,7 +181,14 @@ class VoiceSession:
 
     async def start(self) -> None:
         sessions[self.cid] = self
-        self.vc = await self.channel.connect(cls=nv.VoiceClient, timeout=30)
+        call = getattr(self.channel, "call", None)
+        log.info("joining call in %s (call object: %r, people in call: %s)", self.cid, call,
+                 list(getattr(call, "voice_states", {}) or {}))
+        debug_logging(True)
+        try:
+            self.vc = await self.channel.connect(cls=nv.VoiceClient, timeout=45)
+        finally:
+            debug_logging(False)
         sink = nv.PCMDecodeSink(nv.BasicSink(self._on_packet, media_types=["audio"]))
         self.vc.listen(sink)
         self.task = asyncio.create_task(self._loop())
