@@ -439,6 +439,8 @@ cooldown_until: dict[str, float] = {}  # model -> time it's usable again (from i
 BACKUP_BASE_URL = os.getenv("BACKUP_BASE_URL", "").rstrip("/")
 BACKUP_API_KEY = os.getenv("BACKUP_API_KEY", "")
 BACKUP_MODEL = os.getenv("BACKUP_MODEL", "")
+# several backup models = several separate free limits (Gemini counts limits per model)
+BACKUP_MODELS = [m.strip() for m in os.getenv("BACKUP_MODELS", BACKUP_MODEL).split(",") if m.strip()]
 
 
 def rate_limit_wait(headers, data) -> float:
@@ -589,12 +591,14 @@ async def ask_llm(session: aiohttp.ClientSession, system: str, turns: list[dict]
             if reply is not None:
                 return reply
         # backup provider (only for normal chat, not image requests to a special vision API)
-        if BACKUP_BASE_URL and BACKUP_MODEL and api is None and \
-                cooldown_until.get(f"{BACKUP_BASE_URL}|{BACKUP_MODEL}", 0) <= time.time():
-            reply = await ask_one(session, BACKUP_MODEL, system, turns, temperature,
-                                  (BACKUP_BASE_URL, BACKUP_API_KEY), max_tokens)
-            if reply is not None:
-                return reply
+        if BACKUP_BASE_URL and api is None:
+            for bmodel in BACKUP_MODELS:
+                if cooldown_until.get(f"{BACKUP_BASE_URL}|{bmodel}", 0) > time.time():
+                    continue
+                reply = await ask_one(session, bmodel, system, turns, temperature,
+                                      (BACKUP_BASE_URL, BACKUP_API_KEY), max_tokens)
+                if reply is not None:
+                    return reply
         # everyone is resting: if the soonest one is back within 25s, wait for it and try once more
         soonest = min([cooldown_until.get(f"{base}|{m}", 0) for m in chain]) - time.time()
         if round_ == 0 and soonest <= 25:
