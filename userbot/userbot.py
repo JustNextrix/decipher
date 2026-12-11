@@ -427,13 +427,28 @@ def is_watched(channel) -> bool:
     return not GROUP_IDS or channel.id in GROUP_IDS
 
 
-def is_tagged(msg: discord.Message) -> bool:
+my_message_ids: deque = deque(maxlen=2000)  # IDs of messages the bot sent, to recognise replies to them
+
+
+async def is_tagged(msg: discord.Message) -> bool:
     if is_owner_dm(msg.channel):
         return True  # in your DMs every message counts, no tag needed
     if client.user in msg.mentions:
         return True
-    ref = msg.reference.resolved if msg.reference else None
-    return isinstance(ref, discord.Message) and ref.author.id == client.user.id
+    ref = msg.reference
+    if not ref or not ref.message_id:
+        return False
+    if ref.message_id in my_message_ids:
+        return True
+    if isinstance(ref.resolved, discord.Message):
+        return ref.resolved.author.id == client.user.id
+    # Discord didn't include the original message (old / not cached) - look it up
+    try:
+        original = await msg.channel.fetch_message(ref.message_id)
+        return original.author.id == client.user.id
+    except Exception:
+        log.warning("couldn't check which message %s replied to", msg.id)
+        return False
 
 
 async def seed_history(channel) -> None:
@@ -483,24 +498,33 @@ async def on_message(msg: discord.Message):
         history[cid].append(entry)
 
     if msg.author.id == client.user.id:
+        my_message_ids.append(msg.id)
         return
     if msg.content.strip().lower() == "!status" and msg.author.id == OWNER_ID:
         await msg.channel.send(status_text(cid))
         return
-    tagged = is_tagged(msg)
+    tagged = await is_tagged(msg)
     see_person(cid, msg.author, tagged)
     if not tagged:
         return
 
     async with locks[cid]:  # one reply at a time per group; tags queue up
-        try:
-            reply = await ask_llm(http, build_system(cid, msg.author), build_messages(cid, client.user.id),
-                                  heat_temperature(cid))
-        except Exception:
-            log.exception("LLM call failed")
-            reply = random.choice(["brain.exe stopped responding, try again in a sec",
-                                   "my brain lagged, say that again"])
-        reply = apply_memory_tags(cid, reply)
+        reply = ""
+        for attempt in range(2):  # retry once if the model only sent hidden tags / nothing
+            try:
+                system = build_system(cid, msg.author)
+                if attempt:
+                    system += "\nYour last answer had no visible text. Write an actual chat message this time.\n"
+                raw = await ask_llm(http, system, build_messages(cid, client.user.id), heat_temperature(cid))
+            except Exception:
+                log.exception("LLM call failed")
+                reply = random.choice(["brain.exe stopped responding, try again in a sec",
+                                       "my brain lagged, say that again"])
+                break
+            reply = apply_memory_tags(cid, raw)
+            if reply:
+                break
+            log.warning("model replied with no visible text (attempt %d): %r", attempt + 1, raw[:200])
         if reply:
             await send_human(msg.channel, reply)
 
