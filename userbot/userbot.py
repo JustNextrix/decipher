@@ -40,9 +40,9 @@ LLM_MODEL = os.getenv("LLM_MODEL", "moonshotai/kimi-k2-instruct-0905")
 LLM_FALLBACKS = [m for m in os.getenv(
     "LLM_FALLBACKS", "llama-3.3-70b-versatile,openai/gpt-oss-120b,meta-llama/llama-4-maverick-17b-128e-instruct"
 ).replace(" ", "").split(",") if m]
-LLM_TEMPERATURE = float(os.getenv("LLM_TEMPERATURE", "0.9"))
+LLM_TEMPERATURE = float(os.getenv("LLM_TEMPERATURE", "1.0"))
 # in a heated argument the temperature climbs up to this (more unhinged), then cools back down
-ARGUE_TEMPERATURE = float(os.getenv("ARGUE_TEMPERATURE", "1.15"))
+ARGUE_TEMPERATURE = float(os.getenv("ARGUE_TEMPERATURE", "1.25"))
 # comma-separated group DM channel IDs; empty = every group DM the alt is in
 GROUP_IDS = {int(x) for x in os.getenv("GROUP_IDS", "").replace(" ", "").split(",") if x}
 TIMEZONE = ZoneInfo(os.getenv("TIMEZONE", "Europe/Prague"))
@@ -653,8 +653,33 @@ def add_pings(channel, text: str) -> str:
     return re.sub(r"@+(<@\d+>)", r"\1", text)
 
 
+AI_OPENERS = re.compile(
+    r"^(great question|good question|absolutely|certainly|of course|sure thing|haha+|"
+    r"oh,? i see|i see|ah,? |well,? )[!,.\s]+", re.I)
+
+
+def humanize(text: str) -> str:
+    """Strip the typical AI tells from a reply before it's sent."""
+    text = text.replace("\u2019", "'").replace("\u2018", "'").replace("\u201c", '"').replace("\u201d", '"')
+    text = text.replace("\u2026", "...").replace("\u2011", "-")
+    text = re.sub(r"\s*[\u2014\u2013]\s*", ", ", text)          # em/en dashes -> comma
+    text = re.sub(r",\s*,", ",", text)
+    text = re.sub(r"^\s*[-*\u2022]\s+", "", text, flags=re.M)        # no bullet points
+    text = re.sub(r"\*\*(.+?)\*\*", r"\1", text)                   # no **bold**
+    parts = []
+    for part in re.split(r"\n\s*\n", text):
+        part = AI_OPENERS.sub("", part.strip(), count=1).strip()
+        # people don't end texts with a single period
+        if part.endswith(".") and not part.endswith(".."):
+            part = part[:-1]
+        if part:
+            parts.append(part)
+    return "\n\n".join(parts)
+
+
 async def send_human(channel, reply: str, replying_to=None) -> None:
     """Send like a person texts: typing first, long replies split on blank lines."""
+    reply = humanize(reply) or reply
     reply = add_pings(channel, reply)
     if replying_to is not None:
         # never ping the person it's answering - they're already in the conversation
