@@ -22,7 +22,12 @@ if [ -f "$UB_DIR/.env" ]; then
 fi
 if [ "$write_env" = 1 ]; then
     echo "==> Settings (input for secrets is hidden)"
-    read -rsp "ALT account token: " USER_TOKEN </dev/tty; echo
+    USER_TOKEN=""
+    while [ -z "$USER_TOKEN" ]; do
+        read -rsp "ALT account token (hidden; if paste fails try Ctrl+Shift+V or right-click): " USER_TOKEN </dev/tty; echo
+        USER_TOKEN="$(echo "$USER_TOKEN" | tr -d ' \"')"
+        [ -n "$USER_TOKEN" ] && echo "  got it (${#USER_TOKEN} characters)" || echo "  empty, the paste didn't go through - try again"
+    done
     echo "AI provider:  1) Groq (FREE, default, get a key at console.groq.com)  2) Anthropic Claude (paid)  3) OpenRouter  4) other"
     read -rp "Pick 1-4 [1]: " p </dev/tty
     case "${p:-1}" in
@@ -34,7 +39,12 @@ if [ "$write_env" = 1 ]; then
            FALLBACKS="llama-3.3-70b-versatile,openai/gpt-oss-120b,meta-llama/llama-4-maverick-17b-128e-instruct" ;;
     esac
     read -rp "Model [$MODEL]: " m </dev/tty; MODEL="${m:-$MODEL}"
-    read -rsp "API key: " KEY </dev/tty; echo
+    KEY=""
+    while [ -z "$KEY" ]; do
+        read -rsp "API key (hidden): " KEY </dev/tty; echo
+        KEY="$(echo "$KEY" | tr -d ' "')"
+        [ -n "$KEY" ] && echo "  got it (${#KEY} characters)" || echo "  empty - try again"
+    done
     read -rp "Group DM channel IDs, comma-separated (empty = all group DMs): " GROUP_LIST </dev/tty
     cat > "$UB_DIR/.env" <<ENV
 USER_TOKEN=$USER_TOKEN
