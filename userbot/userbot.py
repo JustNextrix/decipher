@@ -306,8 +306,40 @@ async def ask_one(session: aiohttp.ClientSession, model: str, system: str, turns
     return None
 
 
+# best-sounding chat models first; matched as substrings against what the API actually offers
+PREFERENCE = ["kimi-k2", "claude-sonnet", "llama-4-maverick", "gpt-oss-120b", "qwen3", "llama-3.3-70b",
+              "llama-4-scout", "gpt-oss-20b", "llama"]
+NOT_CHAT = ("whisper", "guard", "tts", "embed", "safeguard", "orpheus", "compound")
+active_models: list[str] = []
+
+
+async def resolve_models(session: aiohttp.ClientSession) -> None:
+    """Ask the API which models exist, so retired models never break the bot."""
+    global active_models
+    wanted = [LLM_MODEL, *[m for m in LLM_FALLBACKS if m != LLM_MODEL]]
+    try:
+        async with session.get(f"{LLM_BASE_URL}/models", headers={"Authorization": f"Bearer {LLM_API_KEY}"},
+                               timeout=aiohttp.ClientTimeout(total=20)) as r:
+            data = await r.json(content_type=None)
+        ids = [m["id"] for m in data.get("data", []) if not any(x in m["id"].lower() for x in NOT_CHAT)]
+    except Exception:
+        log.warning("couldn't list models, using the configured ones as-is")
+        active_models = wanted
+        return
+    chain = [m for m in wanted if m in ids]
+    for pref in PREFERENCE:  # top up with the best available ones
+        for mid in sorted(ids):
+            if pref in mid.lower() and mid not in chain:
+                chain.append(mid)
+    active_models = chain[:5] or wanted
+    missing = [m for m in wanted if m not in ids]
+    if missing:
+        log.warning("not available on this API (skipped): %s", ", ".join(missing))
+    log.info("model order: %s", " -> ".join(active_models))
+
+
 async def ask_llm(session: aiohttp.ClientSession, system: str, turns: list[dict]) -> str:
-    for model in [LLM_MODEL, *[m for m in LLM_FALLBACKS if m != LLM_MODEL]]:
+    for model in active_models or [LLM_MODEL, *[m for m in LLM_FALLBACKS if m != LLM_MODEL]]:
         reply = await ask_one(session, model, system, turns)
         if reply is not None:
             return reply
@@ -375,8 +407,9 @@ async def send_human(channel, reply: str) -> None:
 async def on_ready():
     global http
     http = http or aiohttp.ClientSession()
+    await resolve_models(http)
     groups = [c for c in client.private_channels if isinstance(c, discord.GroupChannel) and is_watched(c)]
-    log.info("Logged in as %s, watching %d group(s), model %s", client.user, len(groups), LLM_MODEL)
+    log.info("Logged in as %s, watching %d group(s) + your DMs", client.user, len(groups))
 
 
 @client.event
