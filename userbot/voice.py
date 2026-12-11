@@ -96,7 +96,8 @@ TTS_VOICE = os.getenv("TTS_VOICE", "troy")
 EDGE_VOICE_EN = os.getenv("EDGE_VOICE_EN", "en-US-AndrewNeural")
 EDGE_VOICE_CS = os.getenv("EDGE_VOICE_CS", "cs-CZ-AntoninNeural")
 SILENCE_SECS = float(os.getenv("VOICE_SILENCE_SECS", "0.8"))   # pause that ends a sentence
-FOLLOWUP_SECS = float(os.getenv("VOICE_FOLLOWUP_SECS", "20"))  # keep talking to someone without the name
+FOLLOWUP_SECS = float(os.getenv("VOICE_FOLLOWUP_SECS", "10"))  # window after it finished talking
+FOLLOWUP_MAX = int(os.getenv("VOICE_FOLLOWUP_MAX", "2"))        # sentences without its name, then name again
 MIN_SPEECH_SECS = 0.5
 MAX_SPEECH_SECS = 15
 
@@ -227,7 +228,8 @@ class VoiceSession:
         self.last_packet: dict[int, float] = {}
         self.task: asyncio.Task | None = None
         self.talk_lock = asyncio.Lock()
-        self.last_spoke_to: dict[int, float] = {}  # user -> when Decipher last answered them
+        self.last_spoke_to: dict[int, float] = {}  # user -> when Decipher finished answering them
+        self.followups_left: dict[int, int] = {}
         self.ears_warned = 0.0
         self.alone_since: float | None = None
         self.decoders: dict[int, object] = {}   # ssrc -> opus decoder
@@ -383,14 +385,19 @@ class VoiceSession:
         ub.history[self.cid].append((uid, ub.label(user) + " (in the call)", text))
 
         named = bool(NAME_RE.search(text))
-        followup = time.time() - self.last_spoke_to.get(uid, 0) < FOLLOWUP_SECS
+        followup = (not named and self.followups_left.get(uid, 0) > 0
+                    and time.time() - self.last_spoke_to.get(uid, 0) < FOLLOWUP_SECS)
         if not (named or followup):
             log.info("not for me (no 'decipher' in it), staying quiet")
             return
+        if named:
+            self.followups_left[uid] = FOLLOWUP_MAX
+        else:
+            self.followups_left[uid] -= 1
         async with self.talk_lock:  # one answer at a time
-            await self._answer(user, text)
+            await self._answer(user, text, followup)
 
-    async def _answer(self, user, text: str) -> None:
+    async def _answer(self, user, text: str, followup: bool = False) -> None:
         system = ub.build_system(self.cid, user) + (
             "\nYOU'RE IN A VOICE CALL right now. Lines marked (in the call) were spoken out loud.\n"
             f"{user.display_name} just said that to you in the call. Your reply will be SPOKEN by a voice:\n"
@@ -399,7 +406,8 @@ class VoiceSession:
             "- no emojis, no markdown, no pings, no 'lol'/'xd' style text (say 'haha' if anything)\n"
             "- write numbers and abbreviations as you'd say them\n"
             "- if it was obviously not meant for you, reply with just: ...\n"
-        )
+        ) + ("They did NOT say your name this time, they might be talking to someone else in the call. "
+             "Only answer if it's clearly still directed at you, otherwise reply with just: ...\n" if followup else "")
         try:
             raw = await ub.ask_llm(ub.http, system, ub.build_messages(self.cid, ub.client.user.id),
                                    ub.heat_temperature(self.cid))
@@ -412,11 +420,14 @@ class VoiceSession:
         reply = re.sub(r"[^\w\s,.!?'\-áčďéěíňóřšťúůýž]", "", reply, flags=re.I)  # no emoji etc
         reply = " ".join(reply.split())
         if not reply or reply.strip(". ") == "":
+            if followup:
+                log.info("follow-up wasn't for me, staying quiet")
+                self.followups_left[user.id] = 0
             return
         ub.history[self.cid].append((ub.client.user.id, "Decipher", reply))
-        self.last_spoke_to[user.id] = time.time()
         log.info("saying: %s", reply)
         await self._speak(reply)
+        self.last_spoke_to[user.id] = time.time()  # follow-up window starts when it stops talking
 
     async def _speak(self, text: str) -> None:
         path = await self._tts(text[:400])
@@ -482,7 +493,6 @@ class VoiceSession:
         form.add_field("file", wav, filename="speech.wav", content_type="audio/wav")
         form.add_field("model", model)
         form.add_field("response_format", "json")
-        form.add_field("prompt", "Decipher, Nextrix")
         try:
             async with ub.http.post(f"{ub.LLM_BASE_URL}/audio/transcriptions", data=form,
                                     headers={"Authorization": f"Bearer {ub.LLM_API_KEY}"},
