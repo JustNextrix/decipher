@@ -16,6 +16,7 @@ import base64
 import io
 import logging
 import os
+import random
 import re
 import tempfile
 import threading
@@ -108,7 +109,7 @@ GAP_SECS = 1.0  # silence between glued clips
 MAX_SPEECH_SECS = 15
 
 BYTES_PER_SEC = 48000 * 2 * 2  # 48 kHz, stereo, 16-bit - what the decoder gives us
-NAME_RE = re.compile(r"\b(de[sc]+i[fp]h?[eau]r+|d[eé]cipher|deci|dešifr\w*|desifr\w*)\b", re.I)
+NAME_RE = re.compile(r"\b(de[sc]+i[fp]h?[eau]r+|d[eé]cipher|deci|dešifr\w*|desifr\w*|(the|da|de) ?cipher|cypher)\b", re.I)
 CZECH_RE = re.compile(r"[ěščřžýáíéůúťďň]", re.I)
 # things Whisper "hears" in silence/noise
 HALLUCINATIONS = re.compile(
@@ -533,6 +534,16 @@ class VoiceSession:
                                    ub.heat_temperature(self.cid), max_tokens=250)
         except Exception:
             log.exception("voice: couldn't think")
+            if time.time() - getattr(self, "brain_warned", 0) > 300:
+                self.brain_warned = time.time()
+                line = random.choice([
+                    "my brain ran out of free juice, give me a few minutes",
+                    "i literally cannot think right now, free tier problems, try again later",
+                    "the icon is out of brain cells for today. come back in a bit",
+                ])
+                path = await self._tts_edge(line, EDGE_VOICE_EN)  # no AI needed, free voice
+                if path:
+                    await self._play(path)
             return
         self.t_thought = time.monotonic()
         self.think_secs = self.t_thought - t_think
@@ -557,17 +568,22 @@ class VoiceSession:
         if not path or not self.vc:
             return
         t_voice = time.monotonic()
+        await self._play(path, timing=(t_tts, t_voice))
+
+    async def _play(self, path: str, timing: tuple[float, float] | None = None) -> None:
         done = asyncio.Event()
         loop = asyncio.get_running_loop()
         try:
             while self.vc.is_playing():
                 await asyncio.sleep(0.1)
             self.vc.play(nv.FFmpegPCMAudio(path), after=lambda e: loop.call_soon_threadsafe(done.set))
-            start = getattr(self, "t_start", t_tts)
-            log.info("answer timing: %.1fs silence wait + %.1fs hearing + %.1fs thinking + %.1fs voice = "
+            if timing:
+                t_tts, t_voice = timing
+                start = getattr(self, "t_start", t_tts)
+                log.info("answer timing: %.1fs silence wait + %.1fs hearing + %.1fs thinking + %.1fs voice = "
                      "%.1fs until it starts talking",
-                     SILENCE_SECS, getattr(self, "t_heard", start) - start, getattr(self, "think_secs", 0.0),
-                     t_voice - t_tts, SILENCE_SECS + time.monotonic() - start)
+                         SILENCE_SECS, getattr(self, "t_heard", start) - start, getattr(self, "think_secs", 0.0),
+                         t_voice - t_tts, SILENCE_SECS + time.monotonic() - start)
             await asyncio.wait_for(done.wait(), timeout=60)
         except Exception:
             log.exception("voice: couldn't play audio")
