@@ -587,6 +587,9 @@ def add_pings(channel, text: str) -> str:
         if u is not None:  # group members who never spoke yet
             names.setdefault(u.name.lower(), u.id)
             names.setdefault(u.display_name.lower(), u.id)
+    # the creator answers to these too, whatever his current display name is
+    for alias in ("nextrix", "daniel"):
+        names.setdefault(alias, OWNER_ID)
     names.pop("everyone", None)
     names.pop("here", None)
     # the model sometimes writes <@name> or <@!id> - normalise those first
