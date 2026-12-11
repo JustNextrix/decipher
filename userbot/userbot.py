@@ -38,6 +38,8 @@ LLM_FALLBACKS = [m for m in os.getenv(
     "LLM_FALLBACKS", "llama-3.3-70b-versatile,openai/gpt-oss-120b,meta-llama/llama-4-maverick-17b-128e-instruct"
 ).replace(" ", "").split(",") if m]
 LLM_TEMPERATURE = float(os.getenv("LLM_TEMPERATURE", "0.9"))
+# in a heated argument the temperature climbs up to this (more unhinged), then cools back down
+ARGUE_TEMPERATURE = float(os.getenv("ARGUE_TEMPERATURE", "1.15"))
 # comma-separated group DM channel IDs; empty = every group DM the alt is in
 GROUP_IDS = {int(x) for x in os.getenv("GROUP_IDS", "").replace(" ", "").split(",") if x}
 TIMEZONE = ZoneInfo(os.getenv("TIMEZONE", "Europe/Prague"))
@@ -148,6 +150,14 @@ def set_feeling(channel_id: int, about: str, text: str) -> None:
 ATTR = r"(?:\s+about=[\"']?([^\"'>]*)[\"']?)?\s*"
 REMEMBER_RE = re.compile(rf"<remember{ATTR}>(.*?)</remember>", re.S | re.I)
 FEEL_RE = re.compile(rf"<feel{ATTR}>(.*?)</feel>", re.S | re.I)
+HEAT_RE = re.compile(r"<heat>\s*(\d)\s*</heat>", re.I)
+heat: dict[int, int] = defaultdict(int)  # per chat: 0 calm .. 3 full argument
+
+
+def heat_temperature(channel_id: int) -> float:
+    return LLM_TEMPERATURE + (ARGUE_TEMPERATURE - LLM_TEMPERATURE) * min(heat[channel_id], 3) / 3
+
+
 FORGET_RE = re.compile(r"<forget\s+id=[\"']?(\d+)[\"']?\s*/?>(?:</forget>)?", re.I)
 
 
@@ -159,7 +169,12 @@ def apply_memory_tags(channel_id: int, reply: str) -> str:
         set_feeling(channel_id, about, text)
     for mem_id in FORGET_RE.findall(reply):
         forget(channel_id, int(mem_id))
-    for rx in (REMEMBER_RE, FEEL_RE, FORGET_RE):
+    levels = HEAT_RE.findall(reply)
+    if levels:
+        heat[channel_id] = min(int(levels[-1]), 3)
+    elif heat[channel_id]:
+        heat[channel_id] -= 1  # no tag = cooling down
+    for rx in (REMEMBER_RE, FEEL_RE, FORGET_RE, HEAT_RE):
         reply = rx.sub("", reply)
     reply = re.sub(r"[ \t]+\n", "\n", reply)
     return re.sub(r"\n{3,}", "\n\n", reply).strip()
@@ -241,6 +256,7 @@ def build_system(channel_id: int, tagger) -> str:
     return (f"{persona}\n{creator}{RULES}\nCurrent time: {now}\n\n"
             f"People in this chat and your notes on them:\n{people_text}\n\n"
             f"Other notes (group, self...):\n{other_text}\n\n"
+            f"Current argument heat: {heat[channel_id]}/3\n\n"
             f"You were just tagged by {who}. Reply to them (the latest message), "
             f"treating them the way your feelings and notes about them say.\n")
 
@@ -278,12 +294,13 @@ def build_messages(channel_id: int, me_id: int) -> list[dict]:
 
 # ---------------------------------------------------------------- LLM
 
-async def ask_one(session: aiohttp.ClientSession, model: str, system: str, turns: list[dict]) -> str | None:
+async def ask_one(session: aiohttp.ClientSession, model: str, system: str, turns: list[dict],
+                  temperature: float = LLM_TEMPERATURE) -> str | None:
     """One model. Returns None if that model is rate-limited, so the next one can be tried."""
     payload = {
         "model": model,
         "messages": [{"role": "system", "content": system}, *turns],
-        "temperature": LLM_TEMPERATURE,
+        "temperature": temperature,
         "max_tokens": 600,
     }
     headers = {"Authorization": f"Bearer {LLM_API_KEY}", "Content-Type": "application/json"}
@@ -338,9 +355,10 @@ async def resolve_models(session: aiohttp.ClientSession) -> None:
     log.info("model order: %s", " -> ".join(active_models))
 
 
-async def ask_llm(session: aiohttp.ClientSession, system: str, turns: list[dict]) -> str:
+async def ask_llm(session: aiohttp.ClientSession, system: str, turns: list[dict],
+                  temperature: float = LLM_TEMPERATURE) -> str:
     for model in active_models or [LLM_MODEL, *[m for m in LLM_FALLBACKS if m != LLM_MODEL]]:
-        reply = await ask_one(session, model, system, turns)
+        reply = await ask_one(session, model, system, turns, temperature)
         if reply is not None:
             return reply
     raise RuntimeError("every model is rate-limited or failing")
@@ -431,7 +449,8 @@ async def on_message(msg: discord.Message):
 
     async with locks[cid]:  # one reply at a time per group; tags queue up
         try:
-            reply = await ask_llm(http, build_system(cid, msg.author), build_messages(cid, client.user.id))
+            reply = await ask_llm(http, build_system(cid, msg.author), build_messages(cid, client.user.id),
+                                  heat_temperature(cid))
         except Exception:
             log.exception("LLM call failed")
             reply = random.choice(["brain.exe stopped responding, try again in a sec",
