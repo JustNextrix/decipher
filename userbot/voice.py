@@ -146,6 +146,12 @@ def setup(main_module) -> None:
     global ub
     ub = main_module
     try:
+        if not discord.opus.is_loaded():
+            discord.opus._load_default()
+        log.info("opus decoder loaded: %s", discord.opus.is_loaded())
+    except Exception:
+        log.exception("couldn't load opus")
+    try:
         import importlib.metadata as md
         versions = {p: md.version(p) for p in ("discord.py-self", "discord-native-voice", "davey", "edge-tts")
                     if _installed(p)}
@@ -219,6 +225,9 @@ class VoiceSession:
         self.last_spoke_to: dict[int, float] = {}  # user -> when Decipher last answered them
         self.ears_warned = 0.0
         self.alone_since: float | None = None
+        self.decoders: dict[int, object] = {}   # ssrc -> opus decoder
+        self.stats = {"ok": 0, "bad": 0, "first_bad": None}
+        self.stats_logged = time.monotonic()
 
     async def start(self) -> None:
         sessions[self.cid] = self
@@ -227,11 +236,15 @@ class VoiceSession:
                  list(getattr(call, "voice_states", {}) or {}))
         debug_logging(True)
         try:
-            self.vc = await self.channel.connect(cls=nv.VoiceClient, timeout=45)
+            kwargs = {"cls": nv.VoiceClient, "timeout": 45}
+            if isinstance(self.channel, (discord.GroupChannel, discord.DMChannel)):
+                kwargs["ring"] = False  # joining must NEVER ring everyone's phones
+            self.vc = await self.channel.connect(**kwargs)
         finally:
             debug_logging(False)
-        sink = nv.PCMDecodeSink(nv.BasicSink(self._on_packet, media_types=["audio"]))
-        self.vc.listen(sink)
+        # raw Opus in, we decode per speaker ourselves: a bad packet gets skipped instead of
+        # crashing the library's receive loop (which made it deaf)
+        self.vc.listen(nv.BasicSink(self._on_packet, media_types=["audio"]))
         self.task = asyncio.create_task(self._loop())
         log.info("joined the call in %s", self.cid)
         await self.channel.send("ok im in. say my name if u want me")
@@ -253,16 +266,34 @@ class VoiceSession:
         if goodbye:
             await self.channel.send(goodbye)
 
-    # runs on the voice receive thread: keep it tiny
+    # runs on the voice receive thread: keep it tiny, never raise
     def _on_packet(self, packet) -> None:
-        uid = packet.user_id
-        if uid is None or packet.codec != "pcm" or uid == ub.client.user.id:
-            return
-        with self.lock:
-            buf = self.buffers.setdefault(uid, bytearray())
-            if len(buf) < BYTES_PER_SEC * MAX_SPEECH_SECS:
-                buf.extend(packet.payload)
-            self.last_packet[uid] = time.monotonic()
+        try:
+            uid = packet.user_id
+            if uid is None or uid == ub.client.user.id or not packet.payload:
+                return
+            if packet.codec == "pcm":
+                pcm = packet.payload
+            else:
+                dec = self.decoders.get(packet.ssrc)
+                if dec is None:
+                    dec = self.decoders[packet.ssrc] = discord.opus.Decoder()
+                try:
+                    pcm = dec.decode(packet.payload)
+                except Exception:
+                    self.stats["bad"] += 1
+                    if self.stats["first_bad"] is None:
+                        p = packet.payload
+                        self.stats["first_bad"] = f"codec={packet.codec} len={len(p)} start={p[:8].hex()}"
+                    return
+            self.stats["ok"] += 1
+            with self.lock:
+                buf = self.buffers.setdefault(uid, bytearray())
+                if len(buf) < BYTES_PER_SEC * MAX_SPEECH_SECS:
+                    buf.extend(pcm)
+                self.last_packet[uid] = time.monotonic()
+        except Exception:
+            self.stats["bad"] += 1
 
     async def _loop(self) -> None:
         while True:
@@ -281,6 +312,11 @@ class VoiceSession:
             for uid, pcm in done:
                 asyncio.create_task(self._handle_speech(uid, pcm))
             await self._check_alone()
+            if now - self.stats_logged > 15 and (self.stats["ok"] or self.stats["bad"]):
+                log.info("voice packets last 15s: %d decoded ok, %d failed%s", self.stats["ok"], self.stats["bad"],
+                         f" (first failure: {self.stats['first_bad']})" if self.stats["first_bad"] else "")
+                self.stats = {"ok": 0, "bad": 0, "first_bad": None}
+                self.stats_logged = now
 
     async def _check_alone(self) -> None:
         call = getattr(self.channel, "call", None)
