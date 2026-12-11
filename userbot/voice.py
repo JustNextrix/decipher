@@ -12,6 +12,7 @@ Everything here is optional: if the voice libraries can't load, the text bot wor
 from __future__ import annotations
 
 import asyncio
+import base64
 import io
 import logging
 import os
@@ -87,7 +88,9 @@ try:
 except ImportError:
     edge_tts = None
 
-STT_MODEL = os.getenv("STT_MODEL", "whisper-large-v3-turbo")
+# each Groq Whisper model has its own free limit: use one, fall over to the next
+STT_MODELS = [m for m in os.getenv("STT_MODELS", "whisper-large-v3-turbo,whisper-large-v3").split(",") if m]
+ears_cooldown: dict[str, float] = {}
 TTS_MODEL = os.getenv("TTS_MODEL", "canopylabs/orpheus-v1-english")
 TTS_VOICE = os.getenv("TTS_VOICE", "troy")
 EDGE_VOICE_EN = os.getenv("EDGE_VOICE_EN", "en-US-AndrewNeural")
@@ -392,6 +395,7 @@ class VoiceSession:
             "\nYOU'RE IN A VOICE CALL right now. Lines marked (in the call) were spoken out loud.\n"
             f"{user.display_name} just said that to you in the call. Your reply will be SPOKEN by a voice:\n"
             "- 1-2 short sentences max, like talking, not texting\n"
+            "- full sass: say it with attitude, the way you'd say it with an eyebrow raised\n"
             "- no emojis, no markdown, no pings, no 'lol'/'xd' style text (say 'haha' if anything)\n"
             "- write numbers and abbreviations as you'd say them\n"
             "- if it was obviously not meant for you, reply with just: ...\n"
@@ -448,9 +452,35 @@ class VoiceSession:
             w.setsampwidth(2)
             w.setframerate(rate)
             w.writeframes(pcm)
+        wav = buf.getvalue()
+
+        # ears chain: each Groq Whisper model has its own free limit, then Gemini as backup ears
+        text = None
+        for model in STT_MODELS:
+            if ears_cooldown.get(model, 0) > time.time():
+                continue
+            text = await self._whisper(wav, model)
+            if text is not None:
+                break
+        if text is None and ub.BACKUP_BASE_URL and ub.BACKUP_API_KEY \
+                and ears_cooldown.get("gemini", 0) <= time.time():
+            text = await self._gemini_ears(wav)
+        if text is None:
+            if time.time() - self.ears_warned > 600:
+                self.ears_warned = time.time()
+                await self.channel.send("cant hear yall rn, my ears ran out of free minutes")
+            return ""
+        text = text.strip()
+        if not text or HALLUCINATIONS.match(text):
+            log.info("heard nothing useful: %r", text)
+            return ""
+        return text
+
+    async def _whisper(self, wav: bytes, model: str) -> str | None:
+        """Text, "" for silence, or None if this model can't be used right now."""
         form = aiohttp.FormData()
-        form.add_field("file", buf.getvalue(), filename="speech.wav", content_type="audio/wav")
-        form.add_field("model", STT_MODEL)
+        form.add_field("file", wav, filename="speech.wav", content_type="audio/wav")
+        form.add_field("model", model)
         form.add_field("response_format", "json")
         form.add_field("prompt", "Decipher, Nextrix")
         try:
@@ -460,22 +490,55 @@ class VoiceSession:
                 data = await r.json(content_type=None)
                 if r.status == 429:
                     wait = ub.rate_limit_wait(r.headers, data)
-                    log.warning("whisper rate-limited, resets in ~%.0fs", wait)
-                    if wait > 60 and time.time() - self.ears_warned > 600:
-                        self.ears_warned = time.time()
-                        await self.channel.send("cant hear yall rn, my ears ran out of free minutes")
-                    return ""
+                    ears_cooldown[model] = time.time() + wait
+                    log.warning("%s rate-limited, resets in ~%.0fs, trying the next ears", model, wait)
+                    return None
                 if r.status != 200:
-                    log.error("whisper error %s: %s", r.status, data)
-                    return ""
+                    log.error("%s error %s: %s", model, r.status, data)
+                    ears_cooldown[model] = time.time() + 300
+                    return None
         except Exception:
-            log.exception("whisper request failed")
-            return ""
-        text = (data.get("text") or "").strip()
-        if not text or HALLUCINATIONS.match(text):
-            log.info("whisper heard nothing useful: %r", text)
-            return ""
-        return text
+            log.exception("%s request failed", model)
+            return None
+        return data.get("text") or ""
+
+    async def _gemini_ears(self, wav: bytes) -> str | None:
+        model = os.getenv("EARS_BACKUP_MODEL", "") or ub.BACKUP_MODEL or "gemini-flash-latest"
+        payload = {
+            "model": model,
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "Transcribe this audio exactly as spoken (it may be Czech or English). "
+                                         "Reply with only the transcript. If there's no speech, reply with nothing."},
+                {"type": "input_audio", "input_audio": {"data": base64.b64encode(wav).decode(), "format": "wav"}},
+            ]}],
+            "temperature": 0,
+            "reasoning_effort": "none",
+        }
+        try:
+            async with ub.http.post(f"{ub.BACKUP_BASE_URL}/chat/completions", json=payload,
+                                    headers={"Authorization": f"Bearer {ub.BACKUP_API_KEY}"},
+                                    timeout=aiohttp.ClientTimeout(total=30)) as r:
+                data = await r.json(content_type=None)
+                if r.status == 400 and "reasoning" in str(data).lower():
+                    payload.pop("reasoning_effort")
+                    async with ub.http.post(f"{ub.BACKUP_BASE_URL}/chat/completions", json=payload,
+                                            headers={"Authorization": f"Bearer {ub.BACKUP_API_KEY}"},
+                                            timeout=aiohttp.ClientTimeout(total=30)) as r2:
+                        r, data = r2, await r2.json(content_type=None)
+                if r.status == 429:
+                    wait = ub.rate_limit_wait(r.headers, data)
+                    ears_cooldown["gemini"] = time.time() + wait
+                    log.warning("gemini ears rate-limited too, resets in ~%.0fs", wait)
+                    return None
+                if r.status != 200:
+                    log.error("gemini ears error %s: %s", r.status, str(data)[:300])
+                    ears_cooldown["gemini"] = time.time() + 300
+                    return None
+        except Exception:
+            log.exception("gemini ears request failed")
+            return None
+        log.info("transcribed with gemini (backup ears)")
+        return data["choices"][0]["message"]["content"] or ""
 
     async def _tts(self, text: str) -> str | None:
         czech = bool(CZECH_RE.search(text))
