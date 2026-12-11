@@ -705,7 +705,9 @@ def drop_helper_sentences(text: str) -> str:
 
 EMOJI = (r"[\U0001F300-\U0001FAFF\U00002600-\U000027BF\U0001F000-\U0001F2FF\U0001F900-\U0001F9FF"
          r"\u200d\ufe0f\u2B50\u2B06\u2934\u2935\u3030\u303D\u3297\u3299]")
-TRAILING_EMOJI = re.compile(rf"(\s*{EMOJI})+\s*$")
+# only the typical chatbot ones; the group's own (😭 ✨ 🙄 ...) stay
+AI_EMOJI = r"(?:🚀|😅|😊|🙂|😄|😃|👍|🎉|💡|🤖|🎨|☕|🌟|💪|🙌|👋|😉|🤔|🧠|🔥|📚|✅|👀)\ufe0f?"
+TRAILING_EMOJI = re.compile(rf"(\s*{AI_EMOJI})+\s*$")
 
 
 def humanize(text: str) -> str:
@@ -821,6 +823,10 @@ Write a compact style guide (max ~250 words) in plain lines, no markdown headers
 - running jokes or recurring topics you can see
 Be concrete and quote real examples. Don't describe individual people by name, describe the group's
 style. Don't judge, just describe. Write it as instructions: "write mostly lowercase", "say 'vole' a lot" etc.
+Leave out completely: slurs (homophobic, racial, ethnic, e.g. "fag", "cigan", the n-word), jokes or
+stereotypes about ethnicity, race, religion or sexuality, and anything about real people's private lives.
+Normal swearing is fine to include. The bot can only send plain text: don't tell it to use gifs, images,
+stickers or custom server emotes.
 
 MESSAGES:
 """
@@ -831,6 +837,8 @@ friend group's Discord chat. Merge them into ONE style guide (max ~300 words, pl
 headers) for a bot that should text exactly like one of them. Keep every concrete quoted phrase, slang
 word and running joke that appears in more than one part, or that seems characteristic. Where parts
 disagree, prefer the newest ones (they're listed oldest first). Write it as instructions.
+Drop any slurs, ethnic/racial/sexuality stereotypes, and anything about gifs, stickers or custom emotes
+(the bot only sends text).
 
 """
 CHUNK_CHARS = 10000      # ~3k tokens per analysis call, inside free-tier limits
