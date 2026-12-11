@@ -309,7 +309,10 @@ class VoiceSession:
                         self.last_packet.pop(uid, None)
                         if len(pcm) >= BYTES_PER_SEC * MIN_SPEECH_SECS:
                             done.append((uid, pcm))
+                        elif pcm:
+                            log.info("ignored %.2fs blip from %s (too short)", len(pcm) / BYTES_PER_SEC, uid)
             for uid, pcm in done:
+                log.info("got %.1fs of speech from %s, sending to whisper", len(pcm) / BYTES_PER_SEC, uid)
                 asyncio.create_task(self._handle_speech(uid, pcm))
             await self._check_alone()
             if now - self.stats_logged > 15 and (self.stats["ok"] or self.stats["bad"]):
@@ -347,6 +350,7 @@ class VoiceSession:
         named = bool(NAME_RE.search(text))
         followup = time.time() - self.last_spoke_to.get(uid, 0) < FOLLOWUP_SECS
         if not (named or followup):
+            log.info("not for me (no 'decipher' in it), staying quiet")
             return
         async with self.talk_lock:  # one answer at a time
             await self._answer(user, text)
@@ -437,6 +441,7 @@ class VoiceSession:
             return ""
         text = (data.get("text") or "").strip()
         if not text or HALLUCINATIONS.match(text):
+            log.info("whisper heard nothing useful: %r", text)
             return ""
         return text
 
