@@ -1,0 +1,356 @@
+"""Decipher in voice calls: hears people (Whisper), thinks (same brain as text), talks (Orpheus / edge-tts).
+
+Commands (in a group DM or DM where the userbot lives):
+  !join   join the call that's currently running in this chat (never starts/rings a new one)
+  !leave  leave the call
+
+In the call it answers when someone says its name ("decipher"), and keeps answering the same
+person for a short while after it spoke, like a normal back-and-forth.
+
+Everything here is optional: if the voice libraries can't load, the text bot works as before.
+"""
+from __future__ import annotations
+
+import asyncio
+import io
+import logging
+import os
+import re
+import tempfile
+import threading
+import time
+import wave
+
+import aiohttp
+import discord
+
+log = logging.getLogger("decipher-voice")
+
+try:
+    from discord.ext import native_voice as nv
+    VOICE_IMPORT_ERROR = None
+except Exception as e:  # missing/incompatible package - voice just stays off
+    nv = None
+    VOICE_IMPORT_ERROR = e
+
+try:
+    import audioop  # stdlib up to 3.12
+except ImportError:
+    try:
+        import audioop_lts as audioop  # 3.13+ (installed with discord.py-self)
+    except ImportError:
+        audioop = None
+
+try:
+    import edge_tts
+except ImportError:
+    edge_tts = None
+
+STT_MODEL = os.getenv("STT_MODEL", "whisper-large-v3-turbo")
+TTS_MODEL = os.getenv("TTS_MODEL", "canopylabs/orpheus-v1-english")
+TTS_VOICE = os.getenv("TTS_VOICE", "troy")
+EDGE_VOICE_EN = os.getenv("EDGE_VOICE_EN", "en-US-AndrewNeural")
+EDGE_VOICE_CS = os.getenv("EDGE_VOICE_CS", "cs-CZ-AntoninNeural")
+SILENCE_SECS = float(os.getenv("VOICE_SILENCE_SECS", "0.8"))   # pause that ends a sentence
+FOLLOWUP_SECS = float(os.getenv("VOICE_FOLLOWUP_SECS", "20"))  # keep talking to someone without the name
+MIN_SPEECH_SECS = 0.5
+MAX_SPEECH_SECS = 15
+
+BYTES_PER_SEC = 48000 * 2 * 2  # 48 kHz, stereo, 16-bit - what the decoder gives us
+NAME_RE = re.compile(r"\b(de[sc]+i[fp]h?[eau]r+|d[eé]cipher|deci|dešifr\w*|desifr\w*)\b", re.I)
+CZECH_RE = re.compile(r"[ěščřžýáíéůúťďň]", re.I)
+# things Whisper "hears" in silence/noise
+HALLUCINATIONS = re.compile(
+    r"^(thank you\.?|thanks for watching!?|you|bye\.?|\.+|titulky vytvořil.*|děkuji\.?|"
+    r"subtitles by.*|♪+|\[.*\]|okay\.?)$", re.I)
+
+ub = None  # the main userbot module, set by setup()
+sessions: dict[int, "VoiceSession"] = {}
+
+
+def setup(main_module) -> None:
+    global ub
+    ub = main_module
+    if nv is None:
+        log.warning("voice disabled, couldn't load discord-native-voice: %s", VOICE_IMPORT_ERROR)
+    elif audioop is None:
+        log.warning("voice: audioop missing, audio is sent to Whisper unconverted")
+
+
+def status() -> str:
+    if nv is None:
+        return "voice: unavailable (library didn't load)"
+    if not sessions:
+        return "voice: not in a call"
+    return "voice: in " + ", ".join(str(cid) for cid in sessions)
+
+
+# ---------------------------------------------------------------- commands
+
+async def handle_command(msg: discord.Message) -> bool:
+    """Returns True if the message was a voice command."""
+    cmd = msg.content.strip().lower()
+    if cmd not in ("!join", "!leave"):
+        return False
+    if nv is None:
+        await msg.channel.send("cant do calls, my voice stuff didnt load (check the logs)")
+        return True
+    cid = msg.channel.id
+    if cmd == "!leave":
+        s = sessions.get(cid)
+        if not s:
+            await msg.channel.send("im not even in a call")
+        else:
+            await s.stop("ok bye")
+        return True
+    if cid in sessions:
+        await msg.channel.send("im already here lol")
+        return True
+    if sessions:
+        await msg.channel.send("im in another call rn")
+        return True
+    call = getattr(msg.channel, "call", None)
+    if call is None:
+        await msg.channel.send("theres no call to join, start one first")
+        return True
+    s = VoiceSession(msg.channel)
+    try:
+        await s.start()
+    except Exception as e:
+        log.exception("couldn't join the call")
+        await msg.channel.send(f"couldnt join, something broke ({type(e).__name__})")
+        sessions.pop(cid, None)
+    return True
+
+
+# ---------------------------------------------------------------- the session
+
+class VoiceSession:
+    def __init__(self, channel) -> None:
+        self.channel = channel
+        self.cid = channel.id
+        self.vc = None
+        self.lock = threading.Lock()            # packets arrive on the receive thread
+        self.buffers: dict[int, bytearray] = {}
+        self.last_packet: dict[int, float] = {}
+        self.task: asyncio.Task | None = None
+        self.talk_lock = asyncio.Lock()
+        self.last_spoke_to: dict[int, float] = {}  # user -> when Decipher last answered them
+        self.ears_warned = 0.0
+        self.alone_since: float | None = None
+
+    async def start(self) -> None:
+        sessions[self.cid] = self
+        self.vc = await self.channel.connect(cls=nv.VoiceClient, timeout=30)
+        sink = nv.PCMDecodeSink(nv.BasicSink(self._on_packet, media_types=["audio"]))
+        self.vc.listen(sink)
+        self.task = asyncio.create_task(self._loop())
+        log.info("joined the call in %s", self.cid)
+        await self.channel.send("ok im in. say my name if u want me")
+
+    async def stop(self, goodbye: str | None = None) -> None:
+        sessions.pop(self.cid, None)
+        if self.task:
+            self.task.cancel()
+        try:
+            if self.vc:
+                try:
+                    self.vc.stop_listening()
+                except Exception:
+                    pass
+                await self.vc.disconnect(force=True)
+        except Exception:
+            log.exception("error while leaving")
+        log.info("left the call in %s", self.cid)
+        if goodbye:
+            await self.channel.send(goodbye)
+
+    # runs on the voice receive thread: keep it tiny
+    def _on_packet(self, packet) -> None:
+        uid = packet.user_id
+        if uid is None or packet.codec != "pcm" or uid == ub.client.user.id:
+            return
+        with self.lock:
+            buf = self.buffers.setdefault(uid, bytearray())
+            if len(buf) < BYTES_PER_SEC * MAX_SPEECH_SECS:
+                buf.extend(packet.payload)
+            self.last_packet[uid] = time.monotonic()
+
+    async def _loop(self) -> None:
+        while True:
+            await asyncio.sleep(0.25)
+            now = time.monotonic()
+            done = []
+            with self.lock:
+                for uid, last in list(self.last_packet.items()):
+                    buf = self.buffers.get(uid)
+                    full = buf is not None and len(buf) >= BYTES_PER_SEC * MAX_SPEECH_SECS
+                    if now - last >= SILENCE_SECS or full:
+                        pcm = bytes(self.buffers.pop(uid, b""))
+                        self.last_packet.pop(uid, None)
+                        if len(pcm) >= BYTES_PER_SEC * MIN_SPEECH_SECS:
+                            done.append((uid, pcm))
+            for uid, pcm in done:
+                asyncio.create_task(self._handle_speech(uid, pcm))
+            await self._check_alone()
+
+    async def _check_alone(self) -> None:
+        call = getattr(self.channel, "call", None)
+        others = []
+        if call is not None:
+            try:
+                others = [uid for uid in call.voice_states if uid != ub.client.user.id]
+            except Exception:
+                others = [1]  # can't tell - assume not alone
+        if call is None or not others:
+            self.alone_since = self.alone_since or time.monotonic()
+            if time.monotonic() - self.alone_since > 60:
+                await self.stop()
+        else:
+            self.alone_since = None
+
+    # ------------------------------------------------------------ hear -> think -> talk
+
+    async def _handle_speech(self, uid: int, pcm: bytes) -> None:
+        text = await self._transcribe(pcm)
+        if not text:
+            return
+        user = ub.client.get_user(uid) or await ub.client.fetch_user(uid)
+        log.info("heard %s: %s", user, text)
+        ub.see_person(self.cid, user, False)
+        ub.history[self.cid].append((uid, ub.label(user) + " (in the call)", text))
+
+        named = bool(NAME_RE.search(text))
+        followup = time.time() - self.last_spoke_to.get(uid, 0) < FOLLOWUP_SECS
+        if not (named or followup):
+            return
+        async with self.talk_lock:  # one answer at a time
+            await self._answer(user, text)
+
+    async def _answer(self, user, text: str) -> None:
+        system = ub.build_system(self.cid, user) + (
+            "\nYOU'RE IN A VOICE CALL right now. Lines marked (in the call) were spoken out loud.\n"
+            f"{user.display_name} just said that to you in the call. Your reply will be SPOKEN by a voice:\n"
+            "- 1-2 short sentences max, like talking, not texting\n"
+            "- no emojis, no markdown, no pings, no 'lol'/'xd' style text (say 'haha' if anything)\n"
+            "- write numbers and abbreviations as you'd say them\n"
+            "- if it was obviously not meant for you, reply with just: ...\n"
+        )
+        try:
+            raw = await ub.ask_llm(ub.http, system, ub.build_messages(self.cid, ub.client.user.id),
+                                   ub.heat_temperature(self.cid))
+        except Exception:
+            log.exception("voice: couldn't think")
+            return
+        reply = ub.apply_memory_tags(self.cid, raw, user.id)
+        reply = ub.humanize(reply)
+        reply = re.sub(r"<@!?\d+>", "", reply)
+        reply = re.sub(r"[^\w\s,.!?'\-áčďéěíňóřšťúůýž]", "", reply, flags=re.I)  # no emoji etc
+        reply = " ".join(reply.split())
+        if not reply or reply.strip(". ") == "":
+            return
+        ub.history[self.cid].append((ub.client.user.id, "Decipher", reply))
+        self.last_spoke_to[user.id] = time.time()
+        log.info("saying: %s", reply)
+        await self._speak(reply)
+
+    async def _speak(self, text: str) -> None:
+        path = await self._tts(text[:400])
+        if not path or not self.vc:
+            return
+        done = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        try:
+            while self.vc.is_playing():
+                await asyncio.sleep(0.1)
+            self.vc.play(nv.FFmpegPCMAudio(path), after=lambda e: loop.call_soon_threadsafe(done.set))
+            await asyncio.wait_for(done.wait(), timeout=60)
+        except Exception:
+            log.exception("voice: couldn't play audio")
+        finally:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+    # ------------------------------------------------------------ APIs
+
+    async def _transcribe(self, pcm: bytes) -> str:
+        # 48 kHz stereo -> 16 kHz mono: 6x smaller upload, plenty for speech
+        rate, channels = 48000, 2
+        if audioop is not None:
+            pcm = audioop.tomono(pcm, 2, 0.5, 0.5)
+            pcm, _ = audioop.ratecv(pcm, 2, 1, 48000, 16000, None)
+            rate, channels = 16000, 1
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as w:
+            w.setnchannels(channels)
+            w.setsampwidth(2)
+            w.setframerate(rate)
+            w.writeframes(pcm)
+        form = aiohttp.FormData()
+        form.add_field("file", buf.getvalue(), filename="speech.wav", content_type="audio/wav")
+        form.add_field("model", STT_MODEL)
+        form.add_field("response_format", "json")
+        form.add_field("prompt", "Decipher, Nextrix. Czech and English.")
+        try:
+            async with ub.http.post(f"{ub.LLM_BASE_URL}/audio/transcriptions", data=form,
+                                    headers={"Authorization": f"Bearer {ub.LLM_API_KEY}"},
+                                    timeout=aiohttp.ClientTimeout(total=30)) as r:
+                data = await r.json(content_type=None)
+                if r.status == 429:
+                    wait = ub.rate_limit_wait(r.headers, data)
+                    log.warning("whisper rate-limited, resets in ~%.0fs", wait)
+                    if wait > 60 and time.time() - self.ears_warned > 600:
+                        self.ears_warned = time.time()
+                        await self.channel.send("cant hear yall rn, my ears ran out of free minutes")
+                    return ""
+                if r.status != 200:
+                    log.error("whisper error %s: %s", r.status, data)
+                    return ""
+        except Exception:
+            log.exception("whisper request failed")
+            return ""
+        text = (data.get("text") or "").strip()
+        if not text or HALLUCINATIONS.match(text):
+            return ""
+        return text
+
+    async def _tts(self, text: str) -> str | None:
+        czech = bool(CZECH_RE.search(text))
+        if not czech:
+            path = await self._tts_groq(text)
+            if path:
+                return path
+        return await self._tts_edge(text, EDGE_VOICE_CS if czech else EDGE_VOICE_EN)
+
+    async def _tts_groq(self, text: str) -> str | None:
+        payload = {"model": TTS_MODEL, "input": text, "voice": TTS_VOICE, "response_format": "wav"}
+        try:
+            async with ub.http.post(f"{ub.LLM_BASE_URL}/audio/speech", json=payload,
+                                    headers={"Authorization": f"Bearer {ub.LLM_API_KEY}"},
+                                    timeout=aiohttp.ClientTimeout(total=30)) as r:
+                if r.status != 200:
+                    log.warning("orpheus tts failed (%s): %s", r.status, (await r.text())[:300])
+                    return None
+                audio = await r.read()
+        except Exception:
+            log.exception("orpheus tts request failed")
+            return None
+        fd, path = tempfile.mkstemp(suffix=".wav")
+        with os.fdopen(fd, "wb") as f:
+            f.write(audio)
+        return path
+
+    async def _tts_edge(self, text: str, voice: str) -> str | None:
+        if edge_tts is None:
+            log.error("no tts available (edge-tts not installed)")
+            return None
+        fd, path = tempfile.mkstemp(suffix=".mp3")
+        os.close(fd)
+        try:
+            await edge_tts.Communicate(text, voice).save(path)
+            return path
+        except Exception:
+            log.exception("edge tts failed")
+            return None

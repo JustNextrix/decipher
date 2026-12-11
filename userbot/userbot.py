@@ -19,6 +19,7 @@ import random
 import re
 import sqlite3
 import subprocess
+import sys
 import time
 import types
 from collections import defaultdict, deque
@@ -647,6 +648,7 @@ def status_text(channel_id: int) -> str:
         f"scheduled here: {scheds}\n"
         + (lambda st: f"style: learned from {st['msg_count']} msgs on {fmt_day(st['updated_at'])}\n" if st
            else "style: not learned (!learnstyle)\n")(db.execute("SELECT * FROM styles WHERE channel_id=?", (channel_id,)).fetchone()) +
+        f"{voice.status()}\n"
         f"watching: {len(groups)} group(s) + your DMs"
     )
 
@@ -1125,6 +1127,9 @@ async def on_message(msg: discord.Message):
     if msg.content.strip().lower() == "!status" and msg.author.id == OWNER_ID:
         await msg.channel.send(status_text(cid))
         return
+    if msg.content.strip().lower() in ("!join", "!leave"):
+        await voice.handle_command(msg)
+        return
     if msg.content.strip().lower().startswith("!learnstyle") and msg.author.id == OWNER_ID:
         await learn_style(msg)
         return
@@ -1239,7 +1244,11 @@ async def on_message_edit(before: discord.Message, after: discord.Message):
                 break
 
 
+import voice  # noqa: E402  (needs everything above; optional - degrades to text-only)
+
+
 def main():
+    voice.setup(sys.modules[__name__])
     if not TOKEN:
         raise SystemExit("USER_TOKEN is missing in userbot/.env (run userbot/install.sh)")
     if not LLM_API_KEY:

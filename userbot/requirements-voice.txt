@@ -1,0 +1,5 @@
+# Voice calls (optional - if these fail to install, the userbot just runs without voice)
+discord.py-self @ git+https://github.com/dolfies/discord.py-self
+discord-native-voice
+davey
+edge-tts
