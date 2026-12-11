@@ -583,11 +583,16 @@ def add_pings(channel, text: str) -> str:
             names.setdefault(u.display_name.lower(), u.id)
     names.pop("everyone", None)
     names.pop("here", None)
-    # longest names first, so "@Kuba Novak" wins over "@Kuba"
+    # the model sometimes writes <@name> or <@!id> - normalise those first
+    for name, uid in names.items():
+        text = re.sub(r"<@!?" + re.escape(name) + r">", f"@{name}", text, flags=re.I)
+    text = re.sub(r"<@!(\d+)>", r"<@\1>", text)
+    # longest names first, so "@Kuba Novak" wins over "@Kuba"; "@@name" counts as one ping
     for name in sorted(names, key=len, reverse=True):
-        pattern = re.compile(r"(?<![\w<])@" + re.escape(name) + r"(?![\w])", re.I)
+        pattern = re.compile(r"(?<![\w<@])@+" + re.escape(name) + r"(?![\w])", re.I)
         text = pattern.sub(f"<@{names[name]}>", text)
-    return text
+    # stray @ in front of an existing ping: "@<@123>" -> "<@123>"
+    return re.sub(r"@+(<@\d+>)", r"\1", text)
 
 
 async def send_human(channel, reply: str) -> None:
