@@ -11,6 +11,7 @@ because discord.py-self and discord.py both install the `discord` package.
 - Any OpenAI-compatible API works (Groq, OpenRouter, Anthropic, OpenAI, Ollama...).
 """
 import asyncio
+import base64
 import logging
 import os
 import pathlib
@@ -439,11 +440,15 @@ PREFERENCE = ["kimi-k2", "claude-sonnet", "llama-4-maverick", "gpt-oss-120b", "q
               "llama-4-scout", "gpt-oss-20b", "llama"]
 NOT_CHAT = ("whisper", "guard", "tts", "embed", "safeguard", "orpheus", "compound")
 active_models: list[str] = []
+# models that can see images, best first (Groq: the Llama 4 ones)
+VISION_PREF = ["llama-4-maverick", "llama-4-scout", "claude-sonnet", "claude-haiku", "gemini", "gpt-4o", "vision"]
+VISION_MODEL = os.getenv("VISION_MODEL", "")
+vision_models: list[str] = []
 
 
 async def resolve_models(session: aiohttp.ClientSession) -> None:
     """Ask the API which models exist, so retired models never break the bot."""
-    global active_models
+    global active_models, vision_models
     wanted = [LLM_MODEL, *[m for m in LLM_FALLBACKS if m != LLM_MODEL]]
     try:
         async with session.get(f"{LLM_BASE_URL}/models", headers={"Authorization": f"Bearer {LLM_API_KEY}"},
@@ -464,11 +469,18 @@ async def resolve_models(session: aiohttp.ClientSession) -> None:
     if missing:
         log.warning("not available on this API (skipped): %s", ", ".join(missing))
     log.info("model order: %s", " -> ".join(active_models))
+    vision_models = [VISION_MODEL] if VISION_MODEL else []
+    for pref in VISION_PREF:
+        for mid in sorted(ids):
+            if pref in mid.lower() and mid not in vision_models:
+                vision_models.append(mid)
+    vision_models = vision_models[:3]
+    log.info("vision models: %s", " -> ".join(vision_models) or "none (images will be ignored)")
 
 
 async def ask_llm(session: aiohttp.ClientSession, system: str, turns: list[dict],
-                  temperature: float = LLM_TEMPERATURE) -> str:
-    for model in active_models or [LLM_MODEL, *[m for m in LLM_FALLBACKS if m != LLM_MODEL]]:
+                  temperature: float = LLM_TEMPERATURE, models: list[str] | None = None) -> str:
+    for model in models or active_models or [LLM_MODEL, *[m for m in LLM_FALLBACKS if m != LLM_MODEL]]:
         reply = await ask_one(session, model, system, turns, temperature)
         if reply is not None:
             return reply
@@ -512,6 +524,7 @@ def status_text(channel_id: int) -> str:
         f"version: {git_info()}\n"
         f"uptime: {uptime()}\n"
         f"model: {models[0]}" + (f" (backups: {len(models) - 1})" if len(models) > 1 else "") + "\n"
+        f"eyes: {vision_models[0] if vision_models else 'none'}\n"
         f"temperature: {heat_temperature(channel_id):.2f} (argument heat {heat[channel_id]}/3)\n"
         f"memory here: {mems} notes, {ppl} people known ({all_mems} notes total)\n"
         f"scheduled here: {scheds}\n"
@@ -620,6 +633,62 @@ async def send_human(channel, reply: str, replying_to=None) -> None:
             async with channel.typing():
                 await asyncio.sleep(min(1.0 + len(chunk) / 25, 7) + random.uniform(0, 1.2))
             await channel.send(chunk)
+
+
+IMAGE_EXT = (".png", ".jpg", ".jpeg", ".webp")
+MAX_IMAGES = 3
+MAX_IMAGE_BYTES = 3_500_000  # base64 grows it by a third; APIs cap around 4-5 MB
+
+
+def image_attachments(msg) -> list:
+    out = []
+    for a in getattr(msg, "attachments", []) or []:
+        ctype = (a.content_type or "").lower()
+        if ctype.startswith("image/") and "gif" not in ctype or a.filename.lower().endswith(IMAGE_EXT):
+            out.append(a)
+    return out
+
+
+async def collect_images(msg: discord.Message) -> list[dict]:
+    """Images on the tagged message, plus on the message it replies to. Returned as API image parts."""
+    atts = image_attachments(msg)
+    ref = msg.reference
+    if ref and ref.message_id:
+        original = ref.resolved if isinstance(ref.resolved, discord.Message) else None
+        if original is None:
+            try:
+                original = await msg.channel.fetch_message(ref.message_id)
+            except Exception:
+                original = None
+        if original is not None:
+            atts += image_attachments(original)
+    parts = []
+    for a in atts[:MAX_IMAGES]:
+        if a.size and a.size > MAX_IMAGE_BYTES:
+            log.info("image %s too big (%d bytes), skipping", a.filename, a.size)
+            continue
+        try:
+            data = await a.read()
+        except Exception:
+            log.warning("couldn't download image %s", a.filename)
+            continue
+        mime = (a.content_type or "image/png").split(";")[0]
+        if not mime.startswith("image/"):
+            mime = "image/jpeg" if a.filename.lower().endswith((".jpg", ".jpeg")) else "image/png"
+        parts.append({"type": "image_url",
+                      "image_url": {"url": f"data:{mime};base64,{base64.b64encode(data).decode()}"}})
+    return parts
+
+
+def with_images(turns: list[dict], images: list[dict]) -> list[dict]:
+    """Attach the images to the last (latest) user turn."""
+    turns = [dict(t) for t in turns]
+    for t in reversed(turns):
+        if t["role"] == "user":
+            note = f"\n[{len(images)} image(s) attached to the latest message - you can see them]"
+            t["content"] = [{"type": "text", "text": t["content"] + note}, *images]
+            break
+    return turns
 
 
 async def fire_schedule(row: sqlite3.Row) -> None:
@@ -738,6 +807,9 @@ async def on_message(msg: discord.Message):
         return
 
     wants_reminder = bool(REMIND_RE.search(msg.content))
+    images = await collect_images(msg) if vision_models else []
+    if images:
+        log.info("seeing %d image(s) from %s", len(images), msg.author)
     async with locks[cid]:  # one reply at a time per group; tags queue up
         reply = ""
         nudge = ""
@@ -750,8 +822,16 @@ async def on_message(msg: discord.Message):
             )
         for attempt in range(3):
             try:
-                raw = await ask_llm(http, build_system(cid, msg.author) + nudge,
-                                    build_messages(cid, client.user.id), heat_temperature(cid))
+                turns = build_messages(cid, client.user.id)
+                raw = None
+                if images:
+                    try:
+                        raw = await ask_llm(http, build_system(cid, msg.author) + nudge,
+                                            with_images(turns, images), heat_temperature(cid), vision_models)
+                    except Exception:
+                        log.warning("vision models failed, answering without seeing the image")
+                if raw is None:
+                    raw = await ask_llm(http, build_system(cid, msg.author) + nudge, turns, heat_temperature(cid))
             except Exception:
                 log.exception("LLM call failed")
                 reply = random.choice(["brain.exe stopped responding, try again in a sec",
