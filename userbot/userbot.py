@@ -81,6 +81,13 @@ db.executescript(
         feeling TEXT NOT NULL DEFAULT '',
         PRIMARY KEY (channel_id, user_id));
     -- reminders / messages it scheduled for itself
+    -- how each chat talks, learned with !learnstyle
+    CREATE TABLE IF NOT EXISTS styles (
+        channel_id INTEGER PRIMARY KEY,
+        guide TEXT NOT NULL,
+        examples TEXT NOT NULL,
+        msg_count INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS schedules (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         channel_id INTEGER NOT NULL,
@@ -364,7 +371,16 @@ def build_system(channel_id: int, tagger, tagged: bool = True) -> str:
         who += " - this is your creator"
 
     now = datetime.now(TIMEZONE).strftime("%A %Y-%m-%d %H:%M")
-    return (f"{persona}\n{creator}{RULES}\nCurrent time: {now}\n\n"
+    style = db.execute("SELECT * FROM styles WHERE channel_id=?", (channel_id,)).fetchone()
+    style_text = ""
+    if style:
+        style_text = (
+            "\nHOW THIS GROUP TALKS (learned from their real messages - talk like one of them, this beats\n"
+            "the generic texting rules above wherever they disagree):\n"
+            f"{style['guide']}\n\nReal messages from this chat, for the feel (copy the style, not the content):\n"
+            f"{style['examples']}\n"
+        )
+    return (f"{persona}\n{style_text}\n{creator}{RULES}\nCurrent time: {now}\n\n"
             f"People in this chat and your notes on them:\n{people_text}\n\n"
             f"Other notes (group, self...):\n{other_text}\n\n"
             f"Your pending scheduled messages:\n{schedules_text(channel_id)}\n\n"
@@ -564,6 +580,8 @@ def status_text(channel_id: int) -> str:
         f"temperature: {heat_temperature(channel_id):.2f} (argument heat {heat[channel_id]}/3)\n"
         f"memory here: {mems} notes, {ppl} people known ({all_mems} notes total)\n"
         f"scheduled here: {scheds}\n"
+        + (lambda st: f"style: learned from {st['msg_count']} msgs on {fmt_day(st['updated_at'])}\n" if st
+           else "style: not learned (!learnstyle)\n")(db.execute("SELECT * FROM styles WHERE channel_id=?", (channel_id,)).fetchone()) +
         f"watching: {len(groups)} group(s) + your DMs"
     )
 
@@ -772,6 +790,67 @@ def with_images(turns: list[dict], images: list[dict]) -> list[dict]:
     return turns
 
 
+STYLE_PROMPT = """You are analysing how a group of friends texts in their Discord chat, so that a bot
+can learn to text exactly like one of them. Below are their real messages (oldest first).
+
+Write a compact style guide (max ~250 words) in plain lines, no markdown headers. Cover:
+- language(s): Czech / English / mix, and when they switch
+- typical message length, how often they send several short messages in a row
+- capitalisation, punctuation, typos they leave in, how they spell things
+- their slang, abbreviations, swear words, filler words, recurring phrases (quote them exactly)
+- emoji / emoticon / "xd" style usage
+- humour style, how they tease each other, how they argue, overall energy
+- running jokes or recurring topics you can see
+Be concrete and quote real examples. Don't describe individual people by name, describe the group's
+style. Don't judge, just describe. Write it as instructions: "write mostly lowercase", "say 'vole' a lot" etc.
+
+MESSAGES:
+"""
+
+
+async def learn_style(msg: discord.Message) -> None:
+    cid = msg.channel.id
+    parts = msg.content.split()
+    limit = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 400
+    limit = max(50, min(limit, 2000))
+    await msg.channel.send(f"reading the last {limit} messages, gimme a sec")
+    lines = []
+    async for m in msg.channel.history(limit=limit):
+        if m.author.id == client.user.id or m.author.bot or not m.content.strip():
+            continue
+        if m.content.startswith("!"):
+            continue
+        lines.append(m.content.strip().replace("\n", " / ")[:200])
+    lines.reverse()
+    if len(lines) < 20:
+        await msg.channel.send(f"only found {len(lines)} usable messages, thats not enough to learn anything")
+        return
+    # stay inside free-tier token limits: newest messages first until ~14k characters
+    picked, total = [], 0
+    for line in reversed(lines):
+        if total + len(line) > 14000:
+            break
+        picked.append(line)
+        total += len(line) + 1
+    picked.reverse()
+    try:
+        guide = await ask_llm(http, "You analyse texting styles. Answer only with the style guide.",
+                              [{"role": "user", "content": STYLE_PROMPT + "\n".join(picked)}], 0.4)
+    except Exception:
+        log.exception("learnstyle failed")
+        await msg.channel.send("brain crashed while reading that, try again later or with fewer messages (!learnstyle 200)")
+        return
+    guide = re.sub(r"<think>.*?</think>", "", guide, flags=re.S).strip()[:3000]
+    # a few short real messages as examples of the feel
+    shorts = list(dict.fromkeys(l for l in picked if 2 <= len(l) <= 80))
+    examples = "\n".join(f"- {l}" for l in random.sample(shorts, min(25, len(shorts))))
+    db.execute("INSERT OR REPLACE INTO styles (channel_id, guide, examples, msg_count, updated_at) VALUES (?,?,?,?,?)",
+               (cid, guide, examples, len(picked), int(time.time())))
+    db.commit()
+    log.info("learned style for %s from %d messages:\n%s", cid, len(picked), guide)
+    await msg.channel.send(f"ok learned how yall talk from {len(picked)} messages. im one of you now")
+
+
 async def fire_schedule(row: sqlite3.Row) -> None:
     cid = row["channel_id"]
     channel = client.get_channel(cid)
@@ -881,6 +960,9 @@ async def on_message(msg: discord.Message):
         return
     if msg.content.strip().lower() == "!status" and msg.author.id == OWNER_ID:
         await msg.channel.send(status_text(cid))
+        return
+    if msg.content.strip().lower().startswith("!learnstyle") and msg.author.id == OWNER_ID:
+        await learn_style(msg)
         return
     tagged = await is_tagged(msg)
     see_person(cid, msg.author, tagged)
