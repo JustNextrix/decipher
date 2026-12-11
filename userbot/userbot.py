@@ -19,8 +19,9 @@ import re
 import sqlite3
 import subprocess
 import time
+import types
 from collections import defaultdict, deque
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import aiohttp
@@ -77,7 +78,17 @@ db.executescript(
         first_seen INTEGER NOT NULL,
         last_seen INTEGER NOT NULL,
         feeling TEXT NOT NULL DEFAULT '',
-        PRIMARY KEY (channel_id, user_id));"""
+        PRIMARY KEY (channel_id, user_id));
+    -- reminders / messages it scheduled for itself
+    CREATE TABLE IF NOT EXISTS schedules (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        channel_id INTEGER NOT NULL,
+        user_id INTEGER,              -- who it's for (pinged in groups); NULL = the whole chat
+        due_at INTEGER NOT NULL,
+        text TEXT NOT NULL,           -- what to say / what it's about
+        repeat TEXT NOT NULL DEFAULT '',  -- '', 'daily', 'weekly'
+        created_by INTEGER,
+        created_at INTEGER NOT NULL);"""
 )
 db.commit()
 
@@ -162,7 +173,73 @@ def heat_temperature(channel_id: int) -> float:
 FORGET_RE = re.compile(r"<forget\s+id=[\"']?(\d+)[\"']?\s*/?>(?:</forget>)?", re.I)
 
 
-def apply_memory_tags(channel_id: int, reply: str) -> str:
+SCHEDULE_RE = re.compile(r"<schedule\s+([^>]*)>(.*?)</schedule>", re.S | re.I)
+UNSCHEDULE_RE = re.compile(r"<unschedule\s+id=[\"']?(\d+)[\"']?\s*/?>(?:</unschedule>)?", re.I)
+ATTRS_RE = re.compile(r"(\w+)\s*=\s*[\"']([^\"']*)[\"']")
+DURATION_RE = re.compile(r"(\d+)\s*(w|d|h|m|s)", re.I)
+UNIT_SECS = {"w": 604800, "d": 86400, "h": 3600, "m": 60, "s": 1}
+REPEAT_SECS = {"daily": 86400, "weekly": 604800}
+
+
+def parse_when(attrs: dict) -> int | None:
+    """in="2h30m" (relative) or at="2026-12-12 18:00" (local time). Returns a unix timestamp."""
+    if attrs.get("in"):
+        parts = DURATION_RE.findall(attrs["in"])
+        secs = sum(int(n) * UNIT_SECS[u.lower()] for n, u in parts)
+        return int(time.time()) + secs if secs > 0 else None
+    if attrs.get("at"):
+        raw = attrs["at"].strip().replace("T", " ")
+        for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d", "%H:%M"):
+            try:
+                dt = datetime.strptime(raw, fmt)
+            except ValueError:
+                continue
+            nowl = datetime.now(TIMEZONE)
+            if fmt == "%H:%M":  # just a time: today, or tomorrow if already passed
+                dt = nowl.replace(hour=dt.hour, minute=dt.minute, second=0, microsecond=0)
+                if dt.timestamp() <= time.time():
+                    dt = dt + timedelta(days=1)
+                return int(dt.timestamp())
+            if fmt == "%Y-%m-%d":
+                dt = dt.replace(hour=9)
+            return int(dt.replace(tzinfo=TIMEZONE).timestamp())
+    return None
+
+
+def add_schedule(channel_id: int, attrs: dict, text: str, author_id: int | None) -> None:
+    due = parse_when(attrs)
+    if not due or not text.strip():
+        log.warning("couldn't understand schedule %s %r", attrs, text)
+        return
+    target = author_id
+    who = attrs.get("for", "").strip()
+    if who.lower() in ("all", "everyone", "group"):
+        target = None
+    elif who:
+        person = find_person(channel_id, who)
+        target = person["user_id"] if person else author_id
+    repeat = attrs.get("repeat", "").lower()
+    repeat = repeat if repeat in REPEAT_SECS else ""
+    db.execute(
+        "INSERT INTO schedules (channel_id, user_id, due_at, text, repeat, created_by, created_at) VALUES (?,?,?,?,?,?,?)",
+        (channel_id, target, due, text.strip()[:500], repeat, author_id, int(time.time())),
+    )
+    db.commit()
+    log.info("scheduled for %s at %s%s: %s", target, datetime.fromtimestamp(due, TIMEZONE),
+             f" ({repeat})" if repeat else "", text.strip())
+
+
+def unschedule(channel_id: int, sched_id: int) -> None:
+    db.execute("DELETE FROM schedules WHERE id=? AND channel_id=?", (sched_id, channel_id))
+    db.commit()
+    log.info("unscheduled #%d", sched_id)
+
+
+def schedules_in(channel_id: int) -> list[sqlite3.Row]:
+    return db.execute("SELECT * FROM schedules WHERE channel_id=? ORDER BY due_at LIMIT 30", (channel_id,)).fetchall()
+
+
+def apply_memory_tags(channel_id: int, reply: str, author_id: int | None = None) -> str:
     """Save/delete what the model asked for, and strip the tags out of the visible reply."""
     for about, text in REMEMBER_RE.findall(reply):
         remember(channel_id, about, text)
@@ -170,12 +247,16 @@ def apply_memory_tags(channel_id: int, reply: str) -> str:
         set_feeling(channel_id, about, text)
     for mem_id in FORGET_RE.findall(reply):
         forget(channel_id, int(mem_id))
+    for attr_text, text in SCHEDULE_RE.findall(reply):
+        add_schedule(channel_id, dict(ATTRS_RE.findall(attr_text)), text, author_id)
+    for sched_id in UNSCHEDULE_RE.findall(reply):
+        unschedule(channel_id, int(sched_id))
     levels = HEAT_RE.findall(reply)
     if levels:
         heat[channel_id] = min(int(levels[-1]), 3)
     elif heat[channel_id]:
         heat[channel_id] -= 1  # no tag = cooling down
-    for rx in (REMEMBER_RE, FEEL_RE, FORGET_RE, HEAT_RE):
+    for rx in (REMEMBER_RE, FEEL_RE, FORGET_RE, HEAT_RE, SCHEDULE_RE, UNSCHEDULE_RE):
         reply = rx.sub("", reply)
     reply = re.sub(r"[ \t]+\n", "\n", reply)
     return re.sub(r"\n{3,}", "\n\n", reply).strip()
@@ -213,6 +294,19 @@ How you treat people:
 
 def fmt_day(ts: int) -> str:
     return datetime.fromtimestamp(ts, TIMEZONE).strftime("%Y-%m-%d")
+
+
+def schedules_text(channel_id: int) -> str:
+    rows = schedules_in(channel_id)
+    if not rows:
+        return "(none)"
+    names = {p["user_id"]: p["username"] for p in people_in(channel_id)}
+    return "\n".join(
+        f"#{r['id']} {datetime.fromtimestamp(r['due_at'], TIMEZONE):%a %Y-%m-%d %H:%M}"
+        f" for {('@' + names.get(r['user_id'], str(r['user_id']))) if r['user_id'] else 'everyone'}"
+        f"{' (' + r['repeat'] + ')' if r['repeat'] else ''}: {r['text']}"
+        for r in rows
+    )
 
 
 def build_system(channel_id: int, tagger) -> str:
@@ -257,6 +351,7 @@ def build_system(channel_id: int, tagger) -> str:
     return (f"{persona}\n{creator}{RULES}\nCurrent time: {now}\n\n"
             f"People in this chat and your notes on them:\n{people_text}\n\n"
             f"Other notes (group, self...):\n{other_text}\n\n"
+            f"Your pending scheduled messages:\n{schedules_text(channel_id)}\n\n"
             f"Current argument heat: {heat[channel_id]}/3\n\n"
             f"You were just tagged by {who}. Reply to them (the latest message), "
             f"treating them the way your feelings and notes about them say.\n")
@@ -394,6 +489,7 @@ def status_text(channel_id: int) -> str:
     mems = db.execute("SELECT COUNT(*) FROM memories WHERE channel_id=?", (channel_id,)).fetchone()[0]
     all_mems = db.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
     ppl = db.execute("SELECT COUNT(*) FROM people WHERE channel_id=?", (channel_id,)).fetchone()[0]
+    scheds = db.execute("SELECT COUNT(*) FROM schedules WHERE channel_id=?", (channel_id,)).fetchone()[0]
     models = active_models or [LLM_MODEL]
     groups = [c for c in client.private_channels if isinstance(c, discord.GroupChannel) and is_watched(c)]
     return (
@@ -403,6 +499,7 @@ def status_text(channel_id: int) -> str:
         f"model: {models[0]}" + (f" (backups: {len(models) - 1})" if len(models) > 1 else "") + "\n"
         f"temperature: {heat_temperature(channel_id):.2f} (argument heat {heat[channel_id]}/3)\n"
         f"memory here: {mems} notes, {ppl} people known ({all_mems} notes total)\n"
+        f"scheduled here: {scheds}\n"
         f"watching: {len(groups)} group(s) + your DMs"
     )
 
@@ -478,11 +575,83 @@ async def send_human(channel, reply: str) -> None:
             await channel.send(chunk)
 
 
+async def fire_schedule(row: sqlite3.Row) -> None:
+    cid = row["channel_id"]
+    channel = client.get_channel(cid)
+    if channel is None:
+        try:
+            channel = await client.fetch_channel(cid)
+        except Exception:
+            log.warning("schedule #%d: channel %s is gone, dropping it", row["id"], cid)
+            return
+    person = None
+    if row["user_id"]:
+        p = db.execute("SELECT * FROM people WHERE channel_id=? AND user_id=?", (cid, row["user_id"])).fetchone()
+        if p:
+            person = types.SimpleNamespace(id=p["user_id"], name=p["username"], display_name=p["display_name"])
+    late = int(time.time()) - row["due_at"]
+    target = person or types.SimpleNamespace(id=0, name="everyone", display_name="the whole chat")
+    system = build_system(cid, target) + (
+        f"\nIMPORTANT: nobody tagged you. It's time for a message YOU scheduled earlier.\n"
+        f"Your note: {row['text']}\n"
+        f"It's for: {'the whole chat' if not person else person.display_name}.\n"
+        + (f"You're {late // 60} minutes late (you were offline), mention it casually.\n" if late > 600 else "")
+        + "Write that message now, in character, like a friend who remembered. Don't mention 'scheduled' "
+          "or tags. Don't add a <heat> tag.\n"
+    )
+    try:
+        raw = await ask_llm(http, system, build_messages(cid, client.user.id) or
+                            [{"role": "user", "content": "(no recent messages)"}], LLM_TEMPERATURE)
+        text = apply_memory_tags(cid, raw, row["user_id"])
+    except Exception:
+        log.exception("schedule #%d: LLM failed, sending the note as-is", row["id"])
+        text = f"reminder: {row['text']}"
+    if not text:
+        text = f"reminder: {row['text']}"
+    if person and isinstance(channel, discord.GroupChannel) and f"<@{person.id}>" not in text:
+        text = f"<@{person.id}> {text}"
+    async with locks[cid]:
+        await send_human(channel, text)
+    log.info("fired schedule #%d", row["id"])
+
+
+async def scheduler_loop() -> None:
+    await client.wait_until_ready()
+    while not client.is_closed():
+        try:
+            due = db.execute("SELECT * FROM schedules WHERE due_at <= ? ORDER BY due_at", (int(time.time()),)).fetchall()
+            for row in due:
+                # move it on / remove it first, so a crash can't make it fire twice
+                if row["repeat"] in REPEAT_SECS:
+                    step = REPEAT_SECS[row["repeat"]]
+                    nxt = row["due_at"]
+                    while nxt <= time.time():
+                        nxt += step
+                    db.execute("UPDATE schedules SET due_at=? WHERE id=?", (nxt, row["id"]))
+                else:
+                    db.execute("DELETE FROM schedules WHERE id=?", (row["id"],))
+                db.commit()
+                if time.time() - row["due_at"] > 3 * 86400:
+                    log.info("schedule #%d is over 3 days late, skipping", row["id"])
+                    continue
+                await fire_schedule(row)
+        except Exception:
+            log.exception("scheduler loop error")
+        await asyncio.sleep(20)
+
+
+scheduler_started = False
+
+
 @client.event
 async def on_ready():
     global http
     http = http or aiohttp.ClientSession()
     await resolve_models(http)
+    global scheduler_started
+    if not scheduler_started:
+        scheduler_started = True
+        asyncio.create_task(scheduler_loop())
     groups = [c for c in client.private_channels if isinstance(c, discord.GroupChannel) and is_watched(c)]
     log.info("Logged in as %s, watching %d group(s) + your DMs", client.user, len(groups))
 
@@ -521,7 +690,7 @@ async def on_message(msg: discord.Message):
                 reply = random.choice(["brain.exe stopped responding, try again in a sec",
                                        "my brain lagged, say that again"])
                 break
-            reply = apply_memory_tags(cid, raw)
+            reply = apply_memory_tags(cid, raw, msg.author.id)
             if reply:
                 break
             log.warning("model replied with no visible text (attempt %d): %r", attempt + 1, raw[:200])
