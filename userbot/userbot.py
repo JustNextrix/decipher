@@ -322,13 +322,22 @@ locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
 http: aiohttp.ClientSession | None = None
 
 
+def is_owner_dm(channel) -> bool:
+    """1:1 DM with the creator - for testing (and just talking). Nobody else's DMs are answered."""
+    return isinstance(channel, discord.DMChannel) and getattr(channel.recipient, "id", None) == OWNER_ID
+
+
 def is_watched(channel) -> bool:
+    if is_owner_dm(channel):
+        return True
     if not isinstance(channel, discord.GroupChannel):
-        return False  # group DMs only: never touches servers or 1:1 DMs
+        return False  # never touches servers or other people's DMs
     return not GROUP_IDS or channel.id in GROUP_IDS
 
 
 def is_tagged(msg: discord.Message) -> bool:
+    if is_owner_dm(msg.channel):
+        return True  # in your DMs every message counts, no tag needed
     if client.user in msg.mentions:
         return True
     ref = msg.reference.resolved if msg.reference else None
@@ -366,7 +375,7 @@ async def send_human(channel, reply: str) -> None:
 async def on_ready():
     global http
     http = http or aiohttp.ClientSession()
-    groups = [c for c in client.private_channels if is_watched(c)]
+    groups = [c for c in client.private_channels if isinstance(c, discord.GroupChannel) and is_watched(c)]
     log.info("Logged in as %s, watching %d group(s), model %s", client.user, len(groups), LLM_MODEL)
 
 
