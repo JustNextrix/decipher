@@ -47,7 +47,7 @@ ARGUE_TEMPERATURE = float(os.getenv("ARGUE_TEMPERATURE", "1.25"))
 GROUP_IDS = {int(x) for x in os.getenv("GROUP_IDS", "").replace(" ", "").split(",") if x}
 TIMEZONE = ZoneInfo(os.getenv("TIMEZONE", "Europe/Prague"))
 HISTORY_LEN = int(os.getenv("HISTORY_LEN", "100"))     # messages of context it sees
-HISTORY_CHARS = int(os.getenv("HISTORY_CHARS", "12000"))  # cap so big chats stay inside free token limits
+HISTORY_CHARS = int(os.getenv("HISTORY_CHARS", "8000"))  # cap so big chats stay inside free token limits
 MAX_MEMORIES = int(os.getenv("MAX_MEMORIES", "120"))   # notes it sees in its prompt
 OWNER_ID = int(os.getenv("OWNER_ID", "578263492629626922"))  # Daniel / Nextrix, the creator
 
