@@ -186,7 +186,7 @@ def status() -> str:
 
 # ---------------------------------------------------------------- compact prompt for voice
 
-VOICE_PERSONA_SECTIONS = ("Background", "ICONIC", "Signature", "SASS", "Arguing", "Hard limits")
+VOICE_PERSONA_SECTIONS = ("Background", "ICONIC", "SASS", "Arguing", "Hard limits")
 
 
 def voice_system(cid: int, user) -> str:
