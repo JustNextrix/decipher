@@ -174,6 +174,12 @@ FORGET_RE = re.compile(r"<forget\s+id=[\"']?(\d+)[\"']?\s*/?>(?:</forget>)?", re
 
 
 SCHEDULE_RE = re.compile(r"<schedule\s+([^>]*)>(.*?)</schedule>", re.S | re.I)
+# messages that ask for a reminder (English + Czech), so the model can't just pretend to set one
+REMIND_RE = re.compile(
+    r"remind|reminder|don'?t let me forget|ping me (in|at|tomorrow|later)|"
+    r"připom|pripom|upozorn|nezapomeň|nezapomen|napiš mi (za|v|zítra|zitra)|napis mi (za|v|zitra)",
+    re.I,
+)
 UNSCHEDULE_RE = re.compile(r"<unschedule\s+id=[\"']?(\d+)[\"']?\s*/?>(?:</unschedule>)?", re.I)
 ATTRS_RE = re.compile(r"(\w+)\s*=\s*[\"']([^\"']*)[\"']")
 DURATION_RE = re.compile(r"(\d+)\s*(w|d|h|m|s)", re.I)
@@ -711,23 +717,36 @@ async def on_message(msg: discord.Message):
     if not tagged:
         return
 
+    wants_reminder = bool(REMIND_RE.search(msg.content))
     async with locks[cid]:  # one reply at a time per group; tags queue up
         reply = ""
-        for attempt in range(2):  # retry once if the model only sent hidden tags / nothing
+        nudge = ""
+        if wants_reminder:
+            nudge = (
+                "\nThe latest message asks for a reminder / scheduled message. You MUST actually create it\n"
+                "with a hidden tag in your reply, otherwise it will NOT happen, e.g.\n"
+                '  <schedule in="30s">their thing</schedule>   or   <schedule at="18:00">their thing</schedule>\n'
+                "(s = seconds, m = minutes, h = hours, d = days). Then confirm casually in your own words.\n"
+            )
+        for attempt in range(3):
             try:
-                system = build_system(cid, msg.author)
-                if attempt:
-                    system += "\nYour last answer had no visible text. Write an actual chat message this time.\n"
-                raw = await ask_llm(http, system, build_messages(cid, client.user.id), heat_temperature(cid))
+                raw = await ask_llm(http, build_system(cid, msg.author) + nudge,
+                                    build_messages(cid, client.user.id), heat_temperature(cid))
             except Exception:
                 log.exception("LLM call failed")
                 reply = random.choice(["brain.exe stopped responding, try again in a sec",
                                        "my brain lagged, say that again"])
                 break
+            if wants_reminder and not SCHEDULE_RE.search(raw) and attempt < 2:
+                log.warning("reminder asked but no <schedule> tag (attempt %d): %r", attempt + 1, raw[:200])
+                nudge += ("\nYOUR LAST ANSWER FORGOT THE <schedule> TAG, so no reminder was created. "
+                          "Include it this time.\n")
+                continue
             reply = apply_memory_tags(cid, raw, msg.author.id)
             if reply:
                 break
             log.warning("model replied with no visible text (attempt %d): %r", attempt + 1, raw[:200])
+            nudge += "\nYour last answer had no visible text. Write an actual chat message this time.\n"
         if reply:
             await send_human(msg.channel, reply)
 
