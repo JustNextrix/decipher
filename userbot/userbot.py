@@ -680,6 +680,8 @@ AI_OPENERS = re.compile(
 HELPER_WORDS = re.compile(
     r"\b(need a hand|want me to|should i|let me know|happy to help|here to help|feel free|"
     r"anything else|how can i help|can i help|ready for whatever|just say the word|"
+    r"maybe i can|i could (help|make|play|write|show)|what (do )?you want me|idk what you want|"
+    r"what would you like|up to you|your call|"
     r"m[uů]žu ti s n[eě][cč][ií]m pomoct|chce[sš],? abych)\b", re.I)
 
 
@@ -692,8 +694,15 @@ def drop_helper_sentences(text: str) -> str:
     return "\n".join(out_lines)
 
 
+EMOJI = (r"[\U0001F300-\U0001FAFF\U00002600-\U000027BF\U0001F000-\U0001F2FF\U0001F900-\U0001F9FF"
+         r"\u200d\ufe0f\u2B50\u2B06\u2934\u2935\u3030\u303D\u3297\u3299]")
+TRAILING_EMOJI = re.compile(rf"(\s*{EMOJI})+\s*$")
+
+
 def humanize(text: str) -> str:
     """Strip the typical AI tells from a reply before it's sent."""
+    # emoji at the end of a message is the #1 chatbot habit; keep ones in the middle (rare, human-ish)
+    text = "\n".join(TRAILING_EMOJI.sub("", line) for line in text.split("\n"))
     stripped = drop_helper_sentences(text).strip()
     if stripped:  # only if something human is left
         text = stripped
@@ -1046,6 +1055,13 @@ async def respond(msgs: list) -> None:
                           "Include it this time.\n")
                 continue
             reply = apply_memory_tags(cid, raw, msg.author.id)
+            if reply and not drop_helper_sentences(reply).strip() and attempt < 2:
+                log.warning("reply was pure assistant talk, retrying: %r", reply[:200])
+                nudge += ("\nYour last answer sounded like an assistant offering to do things for them "
+                          f"(\"{reply[:120]}\"). You're their friend, not their entertainer. "
+                          "React like a friend would, short.\n")
+                reply = ""
+                continue
             if reply:
                 break
             log.warning("model replied with no visible text (attempt %d): %r", attempt + 1, raw[:200])
