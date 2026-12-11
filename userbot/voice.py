@@ -291,15 +291,33 @@ class VoiceSession:
                 await old.disconnect(force=True)
             except Exception:
                 pass
+        # a restart while in the call leaves a "ghost" of us in it; Discord then drops the new connection
+        call = getattr(self.channel, "call", None)
+        if call is not None and ub.client.user.id in getattr(call, "voice_states", {}):
+            log.info("our ghost is still in the call from before, leaving it first")
+            try:
+                await ub.client.change_voice_state(channel=None)
+                await asyncio.sleep(1.5)
+            except Exception:
+                log.exception("couldn't clear the ghost")
         kwargs = {"cls": nv.VoiceClient, "timeout": 45}
         if isinstance(self.channel, (discord.GroupChannel, discord.DMChannel)):
             kwargs["ring"] = False  # joining must NEVER ring everyone's phones
-        try:
-            self.vc = await self.channel.connect(**kwargs)
-        except Exception:
-            log.exception("connect failed")
-            debug_logging(False)
-            raise
+        for attempt in range(3):
+            try:
+                self.vc = await self.channel.connect(**kwargs)
+                break
+            except Exception as e:
+                log.warning("join attempt %d failed: %s: %s", attempt + 1, type(e).__name__, e)
+                for vc in list(getattr(ub.client, "voice_clients", []) or []):
+                    try:
+                        await vc.disconnect(force=True)
+                    except Exception:
+                        pass
+                if attempt == 2:
+                    debug_logging(False)
+                    raise
+                await asyncio.sleep(2 + attempt * 2)
         # detailed logs stay on while in the call: the encryption key exchange keeps happening
         # raw Opus in, we decode per speaker ourselves: a bad packet gets skipped instead of
         # crashing the library's receive loop (which made it deaf)
