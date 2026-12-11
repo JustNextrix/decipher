@@ -269,6 +269,7 @@ class VoiceSession:
         self.talk_lock = asyncio.Lock()
         self.last_spoke_to: dict[int, float] = {}  # user -> when Decipher finished answering them
         self.followups_left: dict[int, int] = {}
+        self.transcript: list[tuple[float, str, str]] = []  # (time, who, text) for the recap
         self.stt_queue: list[tuple[int, bytes]] = []
         self.stt_event = asyncio.Event()
         self.stt_task: asyncio.Task | None = None
@@ -346,6 +347,38 @@ class VoiceSession:
         log.info("left the call in %s", self.cid)
         if goodbye:
             await self.channel.send(goodbye)
+        asyncio.create_task(self._recap())
+
+    async def _recap(self) -> None:
+        """After the call: read the whole transcript once and keep what's worth remembering."""
+        lines = [t for t in self.transcript if not t[1].startswith("Decipher")]
+        if len(lines) < 5:
+            return
+        started = datetime.fromtimestamp(self.transcript[0][0], ub.TIMEZONE)
+        text = "\n".join(f"[{datetime.fromtimestamp(t, ub.TIMEZONE):%H:%M}] {who}: {said}"
+                         for t, who, said in self.transcript)[-12000:]
+        known = "\n".join(f"#{m['id']} [{m['about']}] {m['text']}" for m in ub.memories_for(self.cid)[-40:])
+        prompt = (
+            "You are Decipher. Below is the transcript of a voice call you were just in with your friend group "
+            "(speech-to-text, so expect some mistakes). Pick out what's worth remembering for later: facts people "
+            "said about themselves, plans, what they're working on, inside jokes, arguments and who won, things "
+            "people asked you to remember. Skip small talk and anything you already know (listed below).\n\n"
+            "Answer ONLY with tags, nothing else:\n"
+            '- up to 8 notes: <remember about="username">short note</remember> (about = their @username without @, '
+            '"group" or "self")\n'
+            f'- exactly one call summary: <remember about="group">call on {started:%Y-%m-%d}: one sentence</remember>\n'
+            f"\nAlready known:\n{known or '(nothing)'}\n\nTRANSCRIPT:\n{text}"
+        )
+        try:
+            raw = await ub.ask_llm(ub.http, "You extract memorable facts from transcripts. Only output tags.",
+                                   [{"role": "user", "content": prompt}], 0.3, max_tokens=700)
+        except Exception:
+            log.exception("call recap failed (no brain budget?), the notes from this call are lost")
+            return
+        before = len(ub.memories_for(self.cid))
+        ub.apply_memory_tags(self.cid, raw)
+        log.info("call recap: saved %d note(s) from %d lines of transcript",
+                 len(ub.memories_for(self.cid)) - before, len(self.transcript))
 
     # runs on the voice receive thread: keep it tiny, never raise
     def _on_packet(self, packet) -> None:
@@ -502,6 +535,7 @@ class VoiceSession:
         log.info("heard %s: %s", user, text)
         ub.see_person(self.cid, user, False)
         ub.history[self.cid].append((uid, ub.label(user) + " (in the call)", text))
+        self.transcript.append((time.time(), f"{user.display_name} (@{user.name})", text))
 
         named = bool(NAME_RE.search(text))
         followup = (not named and self.followups_left.get(uid, 0) > 0
@@ -558,6 +592,7 @@ class VoiceSession:
                 self.followups_left[user.id] = 0
             return
         ub.history[self.cid].append((ub.client.user.id, "Decipher", reply))
+        self.transcript.append((time.time(), "Decipher (you)", reply))
         log.info("saying: %s", reply)
         await self._speak(reply)
         self.last_spoke_to[user.id] = time.time()  # follow-up window starts when it stops talking
