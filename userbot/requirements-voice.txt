@@ -1,5 +1,6 @@
 # Voice calls (optional - if these fail to install, the userbot just runs without voice)
 discord.py-self @ git+https://github.com/dolfies/discord.py-self
 discord-native-voice
-davey
+# 0.2 needs prepare/execute_transition calls that discord.py-self doesn't make yet (stays "not ready" = deaf)
+davey>=0.1.7,<0.2
 edge-tts
