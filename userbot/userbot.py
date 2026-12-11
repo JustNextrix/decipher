@@ -489,8 +489,8 @@ async def ask_one(session: aiohttp.ClientSession, model: str, system: str, turns
             if r.status != 200:
                 log.error("%s error %s: %s", model, r.status, data)
                 return None
-            log.info("%s answered in %.1fs", model, time.time() - started)
             text = data["choices"][0]["message"]["content"] or ""
+            log.info("%s answered in %.1fs: %r", model, time.time() - started, text[:120])
             # some models think out loud in <think> blocks; never show that
             return re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip()
     return None
@@ -766,8 +766,26 @@ AI_EMOJI = r"(?:🚀|😅|😊|🙂|😄|😃|👍|🎉|💡|🤖|🎨|☕|🌟|
 TRAILING_EMOJI = re.compile(rf"(\s*{AI_EMOJI})+\s*$")
 
 
+def dedupe(text: str) -> str:
+    """Models sometimes repeat their whole answer ("yo whats upyo whats up"). Keep one copy."""
+    t = text.strip()
+    m = re.fullmatch(r"(.{12,}?)\s*(?:\1\s*)+", t, flags=re.S)
+    if m:
+        t = m.group(1).strip()
+    seen, out = set(), []
+    for part in re.split(r"(\n\s*\n|\n)", t):  # also drop repeated lines/paragraphs
+        key = part.strip().lower()
+        if key and key in seen:
+            continue
+        if key:
+            seen.add(key)
+        out.append(part)
+    return re.sub(r"\n{3,}", "\n\n", "".join(out)).strip()
+
+
 def humanize(text: str) -> str:
     """Strip the typical AI tells from a reply before it's sent."""
+    text = dedupe(text)
     # emoji at the end of a message is the #1 chatbot habit; keep ones in the middle (rare, human-ish)
     text = "\n".join(TRAILING_EMOJI.sub("", line) for line in text.split("\n"))
     stripped = drop_helper_sentences(text).strip()
