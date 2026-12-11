@@ -611,6 +611,36 @@ async def ask_llm(session: aiohttp.ClientSession, system: str, turns: list[dict]
 
 # ---------------------------------------------------------------- discord
 
+async def forgive(msg: discord.Message) -> None:
+    """!forgive @person (or a name) resets its grudge against them; !forgive alone = everyone here."""
+    cid = msg.channel.id
+    targets = [u for u in msg.mentions if u.id != client.user.id]
+    arg = msg.content.split(maxsplit=1)[1].strip() if len(msg.content.split(maxsplit=1)) > 1 else ""
+    if not targets and arg and not arg.startswith("<@"):
+        p = find_person(cid, arg)
+        if p:
+            targets = [types.SimpleNamespace(id=p["user_id"], display_name=p["display_name"])]
+        else:
+            await msg.channel.send(f"who even is {arg}")
+            return
+    if targets:
+        for u in targets:
+            db.execute("UPDATE people SET feeling='forgiven (creator made me)' WHERE channel_id=? AND user_id=?",
+                       (cid, u.id))
+        names = ", ".join(u.display_name for u in targets)
+        reply = random.choice([f"fine. {names} is forgiven. dont make it weird",
+                               f"ugh. ok. {names}, clean slate. for now",
+                               f"forgiven. not forgotten tho {names}"])
+    else:
+        db.execute("UPDATE people SET feeling='' WHERE channel_id=?", (cid,))
+        reply = random.choice(["ok fine everyone is forgiven. group hug or whatever",
+                               "clean slate for everyone. enjoy it while it lasts"])
+    db.commit()
+    heat[cid] = 0
+    log.info("forgive in %s: %s", cid, [getattr(u, "id", None) for u in targets] or "everyone")
+    await msg.channel.send(reply)
+
+
 STARTED_AT = time.time()
 
 
@@ -1131,6 +1161,9 @@ async def on_message(msg: discord.Message):
         return
     if msg.content.strip().lower() == "!status" and msg.author.id == OWNER_ID:
         await msg.channel.send(status_text(cid))
+        return
+    if msg.content.strip().lower().startswith("!forgive") and msg.author.id == OWNER_ID:
+        await forgive(msg)
         return
     if msg.content.strip().lower() in ("!join", "!leave"):
         await voice.handle_command(msg)
