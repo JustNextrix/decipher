@@ -58,7 +58,7 @@ def _patch_voice_handshake() -> None:
             if self.state in states:
                 if waited >= 10:
                     log.info("voice handshake: reached %s by re-checking (the missed-signal workaround)",
-                             self.state.name)
+                             getattr(self.state, "name", self.state))
                 return
             if deadline is not None and loop.time() >= deadline:
                 raise asyncio.TimeoutError()
