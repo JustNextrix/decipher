@@ -103,7 +103,7 @@ CZECH_RE = re.compile(r"[ěščřžýáíéůúťďň]", re.I)
 # things Whisper "hears" in silence/noise
 HALLUCINATIONS = re.compile(
     r"^(thank you\.?|thanks for watching!?|you|bye\.?|\.+|titulky vytvořil.*|děkuji\.?|"
-    r"subtitles by.*|♪+|\[.*\]|okay\.?)$", re.I)
+    r"subtitles by.*|♪+|\[.*\]|okay\.?|czech and english\.?|decipher,? nextrix\.?)$", re.I)
 
 ub = None  # the main userbot module, set by setup()
 sessions: dict[int, "VoiceSession"] = {}
@@ -122,7 +122,9 @@ class _VoiceEventsOnly(logging.Filter):
     """Let only voice-related gateway events through (the gateway debug log is very chatty)."""
     def filter(self, record: logging.LogRecord) -> bool:
         msg = record.getMessage()
-        return "VOICE" in msg or "voice" in msg or "CALL" in msg
+        if "binary frame" in msg:  # per-frame noise
+            return False
+        return any(k in msg for k in ("VOICE", "voice", "CALL", "MLS", "DAVE", "dave", "ransition"))
 
 
 def debug_logging(on: bool) -> None:
@@ -251,6 +253,7 @@ class VoiceSession:
 
     async def stop(self, goodbye: str | None = None) -> None:
         sessions.pop(self.cid, None)
+        debug_logging(False)
         if self.task:
             self.task.cancel()
         try:
@@ -271,6 +274,9 @@ class VoiceSession:
         try:
             uid = packet.user_id
             if uid is None or uid == ub.client.user.id or not packet.payload:
+                return
+            if packet.payload == b"\xf8\xff\xfe":  # opus silence frame (sent unencrypted), not speech
+                self.stats["silence"] = self.stats.get("silence", 0) + 1
                 return
             if packet.codec == "pcm":
                 pcm = packet.payload
@@ -315,11 +321,27 @@ class VoiceSession:
                 log.info("got %.1fs of speech from %s, sending to whisper", len(pcm) / BYTES_PER_SEC, uid)
                 asyncio.create_task(self._handle_speech(uid, pcm))
             await self._check_alone()
-            if now - self.stats_logged > 15 and (self.stats["ok"] or self.stats["bad"]):
-                log.info("voice packets last 15s: %d decoded ok, %d failed%s", self.stats["ok"], self.stats["bad"],
-                         f" (first failure: {self.stats['first_bad']})" if self.stats["first_bad"] else "")
+            if now - self.stats_logged > 15:
+                log.info("voice packets last 15s: %d speech decoded, %d silence frames, %d failed%s | %s",
+                         self.stats["ok"], self.stats.get("silence", 0), self.stats["bad"],
+                         f" (first failure: {self.stats['first_bad']})" if self.stats["first_bad"] else "",
+                         self._encryption_status())
                 self.stats = {"ok": 0, "bad": 0, "first_bad": None}
                 self.stats_logged = now
+
+    def _encryption_status(self) -> str:
+        try:
+            conn = self.vc._connection
+            sess = conn.dave_session
+            if sess is None:
+                return f"DAVE: protocol v{conn.dave_protocol_version}, no session"
+            people = [uid for uid in getattr(self.channel.call, "voice_states", {}) if uid != ub.client.user.id]
+            passthrough = {uid: bool(sess.can_passthrough(uid)) for uid in people}
+            return (f"DAVE: protocol v{conn.dave_protocol_version}, status={getattr(sess, 'status', '?')}, "
+                    f"ready={getattr(sess, 'ready', '?')}, can_encrypt={getattr(conn, 'can_encrypt', '?')}, "
+                    f"pending transitions={dict(conn.dave_pending_transitions)}, passthrough={passthrough}")
+        except Exception as e:
+            return f"DAVE status unknown ({type(e).__name__}: {e})"
 
     async def _check_alone(self) -> None:
         call = getattr(self.channel, "call", None)
@@ -420,7 +442,7 @@ class VoiceSession:
         form.add_field("file", buf.getvalue(), filename="speech.wav", content_type="audio/wav")
         form.add_field("model", STT_MODEL)
         form.add_field("response_format", "json")
-        form.add_field("prompt", "Decipher, Nextrix. Czech and English.")
+        form.add_field("prompt", "Decipher, Nextrix")
         try:
             async with ub.http.post(f"{ub.LLM_BASE_URL}/audio/transcriptions", data=form,
                                     headers={"Authorization": f"Bearer {ub.LLM_API_KEY}"},
