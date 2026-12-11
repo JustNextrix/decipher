@@ -21,6 +21,7 @@ import tempfile
 import threading
 import time
 import wave
+from datetime import datetime
 
 import aiohttp
 import discord
@@ -100,6 +101,10 @@ VOICE_CONTEXT_CHARS = int(os.getenv("VOICE_CONTEXT_CHARS", "2500"))  # less to r
 FOLLOWUP_SECS = float(os.getenv("VOICE_FOLLOWUP_SECS", "10"))  # window after it finished talking
 FOLLOWUP_MAX = int(os.getenv("VOICE_FOLLOWUP_MAX", "2"))        # sentences without its name, then name again
 MIN_SPEECH_SECS = 0.5
+# free Whisper allows ~20 requests/min per model: send at most one batch every N seconds and glue
+# everything said meanwhile into that one request (Whisper's timestamps tell us who said what)
+STT_MIN_INTERVAL = float(os.getenv("STT_MIN_INTERVAL", "2.5"))
+GAP_SECS = 1.0  # silence between glued clips
 MAX_SPEECH_SECS = 15
 
 BYTES_PER_SEC = 48000 * 2 * 2  # 48 kHz, stereo, 16-bit - what the decoder gives us
@@ -179,6 +184,38 @@ def status() -> str:
     return "voice: in " + ", ".join(str(cid) for cid in sessions)
 
 
+# ---------------------------------------------------------------- compact prompt for voice
+
+VOICE_PERSONA_SECTIONS = ("Background", "SASS", "Arguing", "Hard limits")
+
+
+def voice_system(cid: int, user) -> str:
+    """A slimmer version of the text prompt: spoken answers need far less, and tokens are the
+    free-tier bottleneck. No texting rules, no example messages, short notes."""
+    persona = ub.PERSONA_FILE.read_text(encoding="utf-8") if ub.PERSONA_FILE.exists() else "You are Decipher."
+    blocks = re.split(r"\n\s*\n", persona)
+    kept = [b for b in blocks if b.strip().startswith(VOICE_PERSONA_SECTIONS)]
+    persona_text = "\n\n".join(kept) if kept else persona[:2500]
+
+    style = ub.db.execute("SELECT guide FROM styles WHERE channel_id=?", (cid,)).fetchone()
+    style_text = f"\nHow this group talks (match the vibe, in speech):\n{style['guide'][:1200]}\n" if style else ""
+
+    mems = ub.memories_for(cid)
+    lines = []
+    for p in ub.people_in(cid)[:10]:
+        tag = " [YOUR CREATOR]" if p["user_id"] == ub.OWNER_ID else ""
+        notes = [m["text"] for m in mems if m["about"] == p["username"].lower()][-2:]
+        line = f"- {p['display_name']}{tag}: you feel {p['feeling'] or 'neutral'}"
+        if notes:
+            line += "; " + "; ".join(notes)
+        lines.append(line)
+    creator = (f"Daniel / Nextrix (id {ub.OWNER_ID}) made you: loyal to him, but you still argue and tease.\n")
+    return (f"You are Decipher, a member of a friend group's Discord call.\n{persona_text}\n{style_text}\n"
+            f"{creator}People:\n" + "\n".join(lines) +
+            '\nTo remember something important: <remember about="username">note</remember> (hidden).\n'
+            f"Current time: {datetime.now(ub.TIMEZONE):%A %H:%M}\n")
+
+
 # ---------------------------------------------------------------- commands
 
 async def handle_command(msg: discord.Message) -> bool:
@@ -231,6 +268,10 @@ class VoiceSession:
         self.talk_lock = asyncio.Lock()
         self.last_spoke_to: dict[int, float] = {}  # user -> when Decipher finished answering them
         self.followups_left: dict[int, int] = {}
+        self.stt_queue: list[tuple[int, bytes]] = []
+        self.stt_event = asyncio.Event()
+        self.stt_task: asyncio.Task | None = None
+        self.last_stt = 0.0
         self.ears_warned = 0.0
         self.alone_since: float | None = None
         self.decoders: dict[int, object] = {}   # ssrc -> opus decoder
@@ -264,14 +305,16 @@ class VoiceSession:
         # crashing the library's receive loop (which made it deaf)
         self.vc.listen(nv.BasicSink(self._on_packet, media_types=["audio"]))
         self.task = asyncio.create_task(self._loop())
+        self.stt_task = asyncio.create_task(self._stt_worker())
         log.info("joined the call in %s", self.cid)
         await self.channel.send("ok im in. say my name if u want me")
 
     async def stop(self, goodbye: str | None = None) -> None:
         sessions.pop(self.cid, None)
         debug_logging(False)
-        if self.task:
-            self.task.cancel()
+        for t in (self.task, self.stt_task):
+            if t:
+                t.cancel()
         try:
             if self.vc:
                 try:
@@ -334,8 +377,9 @@ class VoiceSession:
                         elif pcm:
                             log.info("ignored %.2fs blip from %s (too short)", len(pcm) / BYTES_PER_SEC, uid)
             for uid, pcm in done:
-                log.info("got %.1fs of speech from %s, sending to whisper", len(pcm) / BYTES_PER_SEC, uid)
-                asyncio.create_task(self._handle_speech(uid, pcm))
+                log.info("got %.1fs of speech from %s", len(pcm) / BYTES_PER_SEC, uid)
+                self.stt_queue.append((uid, pcm))
+                self.stt_event.set()
             await self._check_alone()
             if now - self.stats_logged > 15:
                 log.info("voice packets last 15s: %d speech decoded, %d silence frames, %d failed%s | %s",
@@ -376,10 +420,63 @@ class VoiceSession:
 
     # ------------------------------------------------------------ hear -> think -> talk
 
+    async def _stt_worker(self) -> None:
+        while True:
+            await self.stt_event.wait()
+            wait = self.last_stt + STT_MIN_INTERVAL - time.monotonic()
+            if wait > 0:
+                await asyncio.sleep(wait)  # collect more clips meanwhile -> fewer requests
+            await asyncio.sleep(0.2)
+            self.stt_event.clear()
+            batch, self.stt_queue = self.stt_queue, []
+            if not batch:
+                continue
+            self.last_stt = time.monotonic()
+            t0 = time.monotonic()
+            try:
+                results = await self._transcribe_batch(batch)
+            except Exception:
+                log.exception("transcribing failed")
+                continue
+            log.info("transcribed %d clip(s) in one go, %.1fs", len(batch), time.monotonic() - t0)
+            for uid, text in results:
+                if text:
+                    self.t_start, self.t_heard = t0, time.monotonic()
+                    asyncio.create_task(self._after_transcript(uid, text))
+
+    async def _transcribe_batch(self, batch: list[tuple[int, bytes]]) -> list[tuple[int, str]]:
+        if len(batch) == 1:
+            uid, pcm = batch[0]
+            return [(uid, await self._transcribe(pcm))]
+        # glue clips with silence, one Whisper request, split back by timestamps
+        gap = b"\x00" * int(BYTES_PER_SEC * GAP_SECS)
+        glued, spans, pos = bytearray(), [], 0.0
+        for uid, pcm in batch:
+            dur = len(pcm) / BYTES_PER_SEC
+            spans.append((pos, pos + dur))
+            glued += pcm + gap
+            pos += dur + GAP_SECS
+        segments = await self._whisper_segments(self._to_wav(bytes(glued)))
+        if segments is None:  # no Whisper available: backup ears one by one
+            return [(uid, await self._transcribe(pcm)) for uid, pcm in batch]
+        texts = [[] for _ in batch]
+        for seg in segments:
+            a, b, t = float(seg.get("start", 0)), float(seg.get("end", 0)), (seg.get("text") or "").strip()
+            if not t or HALLUCINATIONS.match(t):
+                continue
+            overlaps = [max(0.0, min(b, e) - max(a, st)) for st, e in spans]
+            best = max(range(len(spans)), key=lambda i: overlaps[i])
+            if overlaps[best] > 0:
+                texts[best].append(t)
+        return [(uid, " ".join(texts[i])) for i, (uid, _) in enumerate(batch)]
+
     async def _handle_speech(self, uid: int, pcm: bytes) -> None:
         self.t_start = time.monotonic()
         text = await self._transcribe(pcm)
         self.t_heard = time.monotonic()
+        await self._after_transcript(uid, text)
+
+    async def _after_transcript(self, uid: int, text: str) -> None:
         if not text:
             return
         user = ub.client.get_user(uid) or await ub.client.fetch_user(uid)
@@ -401,7 +498,7 @@ class VoiceSession:
             await self._answer(user, text, followup)
 
     async def _answer(self, user, text: str, followup: bool = False) -> None:
-        system = ub.build_system(self.cid, user) + (
+        system = voice_system(self.cid, user) + (
             "\nYOU'RE IN A VOICE CALL right now. Lines marked (in the call) were spoken out loud.\n"
             f"{user.display_name} just said that to you in the call. Your reply will be SPOKEN by a voice:\n"
             "- 1-2 short sentences max, like talking, not texting\n"
@@ -464,7 +561,8 @@ class VoiceSession:
 
     # ------------------------------------------------------------ APIs
 
-    async def _transcribe(self, pcm: bytes) -> str:
+    @staticmethod
+    def _to_wav(pcm: bytes) -> bytes:
         # 48 kHz stereo -> 16 kHz mono: 6x smaller upload, plenty for speech
         rate, channels = 48000, 2
         if audioop is not None:
@@ -477,15 +575,28 @@ class VoiceSession:
             w.setsampwidth(2)
             w.setframerate(rate)
             w.writeframes(pcm)
-        wav = buf.getvalue()
+        return buf.getvalue()
+
+    async def _whisper_segments(self, wav: bytes) -> list[dict] | None:
+        for model in STT_MODELS:
+            if ears_cooldown.get(model, 0) > time.time():
+                continue
+            data = await self._whisper(wav, model, verbose=True)
+            if data is not None:
+                return data.get("segments") or []
+        return None
+
+    async def _transcribe(self, pcm: bytes) -> str:
+        wav = self._to_wav(pcm)
 
         # ears chain: each Groq Whisper model has its own free limit, then Gemini as backup ears
         text = None
         for model in STT_MODELS:
             if ears_cooldown.get(model, 0) > time.time():
                 continue
-            text = await self._whisper(wav, model)
-            if text is not None:
+            data = await self._whisper(wav, model)
+            if data is not None:
+                text = data.get("text") or ""
                 break
         if text is None and ub.BACKUP_BASE_URL and ub.BACKUP_API_KEY \
                 and ears_cooldown.get("gemini", 0) <= time.time():
@@ -501,12 +612,12 @@ class VoiceSession:
             return ""
         return text
 
-    async def _whisper(self, wav: bytes, model: str) -> str | None:
-        """Text, "" for silence, or None if this model can't be used right now."""
+    async def _whisper(self, wav: bytes, model: str, verbose: bool = False) -> dict | None:
+        """The Whisper response, or None if this model can't be used right now."""
         form = aiohttp.FormData()
         form.add_field("file", wav, filename="speech.wav", content_type="audio/wav")
         form.add_field("model", model)
-        form.add_field("response_format", "json")
+        form.add_field("response_format", "verbose_json" if verbose else "json")
         try:
             async with ub.http.post(f"{ub.LLM_BASE_URL}/audio/transcriptions", data=form,
                                     headers={"Authorization": f"Bearer {ub.LLM_API_KEY}"},
@@ -524,7 +635,7 @@ class VoiceSession:
         except Exception:
             log.exception("%s request failed", model)
             return None
-        return data.get("text") or ""
+        return data
 
     async def _gemini_ears(self, wav: bytes) -> str | None:
         model = os.getenv("EARS_BACKUP_MODEL", "") or ub.BACKUP_MODEL or "gemini-flash-latest"
