@@ -820,8 +820,26 @@ def dedupe(text: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", "".join(out)).strip()
 
 
-def humanize(text: str) -> str:
-    """Strip the typical AI tells from a reply before it's sent."""
+CODE_RE = re.compile(r"(```.*?```|`[^`\n]+`)", re.S)
+
+
+def outside_code(text: str, fn) -> str:
+    """Apply fn only to the prose, never inside `code` or ```code blocks```."""
+    out = []
+    for piece in CODE_RE.split(text):
+        if not piece:
+            continue
+        if CODE_RE.fullmatch(piece):
+            out.append(piece)
+        else:
+            lead = piece[:len(piece) - len(piece.lstrip())]
+            trail = piece[len(piece.rstrip()):]
+            body = fn(piece.strip())
+            out.append(lead + body + trail if body else lead or trail)
+    return "".join(out)
+
+
+def _humanize_prose(text: str) -> str:
     text = dedupe(text)
     # emoji at the end of a message is the #1 chatbot habit; keep ones in the middle (rare, human-ish)
     text = "\n".join(TRAILING_EMOJI.sub("", line) for line in text.split("\n"))
@@ -832,8 +850,9 @@ def humanize(text: str) -> str:
     text = text.replace("\u2026", "...").replace("\u2011", "-")
     text = re.sub(r"\s*[\u2014\u2013]\s*", ", ", text)          # em/en dashes -> comma
     text = re.sub(r",\s*,", ",", text)
-    text = re.sub(r"^\s*[-*\u2022]\s+", "", text, flags=re.M)        # no bullet points
+    text = re.sub(r"^\s*[*\u2022]\s+", "- ", text, flags=re.M)     # fancy bullets -> plain dash
     text = re.sub(r"\*\*(.+?)\*\*", r"\1", text)                   # no **bold**
+    text = re.sub(r"^#{1,6}\s+", "", text, flags=re.M)             # no markdown headers
     parts = []
     for part in re.split(r"\n\s*\n", text):
         part = AI_OPENERS.sub("", part.strip(), count=1).strip()
@@ -845,25 +864,60 @@ def humanize(text: str) -> str:
     return "\n\n".join(parts)
 
 
+def humanize(text: str) -> str:
+    """Strip the typical AI tells from a reply before it's sent (code is left alone)."""
+    return outside_code(text, _humanize_prose).strip()
+
+
+def split_messages(reply: str) -> list[str]:
+    """Split a reply into Discord messages: on blank lines like people text, but never inside a code
+    block, and long code gets split into several properly fenced blocks."""
+    blocks = {}
+
+    def stash(m):
+        key = f"\x00{len(blocks)}\x00"
+        blocks[key] = m.group(0)
+        return key
+    masked = re.sub(r"```.*?```", stash, reply, flags=re.S)
+    parts = [p.strip() for p in re.split(r"\n\s*\n", masked) if p.strip()]
+    if len(parts) > 3:
+        parts = parts[:2] + ["\n\n".join(parts[2:])]
+    out = []
+    for part in parts:
+        for key, code in blocks.items():
+            part = part.replace(key, code)
+        if len(part) <= 1900:
+            out.append(part)
+            continue
+        # too long: cut on lines, re-fence code that gets cut
+        chunk, in_code, fence = "", False, "```"
+        for line in part.split("\n"):
+            if len(chunk) + len(line) + 1 > 1850:
+                out.append(chunk + ("\n```" if in_code else ""))
+                chunk = (fence + "\n") if in_code else ""
+            if line.strip().startswith("```"):
+                in_code = not in_code
+                fence = line.strip() if in_code else fence
+            chunk += line + "\n"
+        if chunk.strip():
+            out.append(chunk.rstrip())
+    return [o for o in out if o.strip()]
+
+
 async def send_human(channel, reply: str, replying_to=None) -> None:
     """Send like a person texts: typing first, long replies split on blank lines."""
     reply = humanize(reply) or reply
-    reply = add_pings(channel, reply)
+    reply = outside_code(reply, lambda t: add_pings(channel, t))
     if replying_to is not None:
         # never ping the person it's answering - they're already in the conversation
         reply = re.sub(rf"\s*<@!?{replying_to.id}>\s*", f" {replying_to.display_name} ", reply)
         reply = re.sub(r"[ \t]{2,}", " ", reply)
         reply = re.sub(r" +([,.!?])", r"\1", reply).strip()
-    parts = [p.strip() for p in re.split(r"\n\s*\n", reply) if p.strip()]
-    if len(parts) > 3:
-        parts = parts[:2] + ["\n\n".join(parts[2:])]
-    for part in parts:
-        for i in range(0, len(part), 1900):
-            chunk = part[i:i + 1900]
-            async with channel.typing():
-                # fast texter: ~0.5-3s per message
-                await asyncio.sleep(min(0.4 + len(chunk) / 60, 3) + random.uniform(0, 0.5))
-            await channel.send(chunk)
+    for chunk in split_messages(reply):
+        async with channel.typing():
+            # fast texter: ~0.5-3s per message
+            await asyncio.sleep(min(0.4 + len(chunk) / 60, 3) + random.uniform(0, 0.5))
+        await channel.send(chunk)
 
 
 IMAGE_EXT = (".png", ".jpg", ".jpeg", ".webp")
