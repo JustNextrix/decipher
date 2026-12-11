@@ -33,6 +33,47 @@ except Exception as e:  # missing/incompatible package - voice just stays off
     nv = None
     VOICE_IMPORT_ERROR = e
 
+def _patch_voice_handshake() -> None:
+    """Work around a race in discord.py-self's voice handshake.
+
+    The library signals state changes by setting and immediately clearing an asyncio.Event. When
+    Discord sends VOICE_STATE_UPDATE and VOICE_SERVER_UPDATE in the same instant (it does), the
+    second signal can land before the waiter re-subscribes, and the handshake hangs until timeout.
+    This version also re-checks the state every 0.1s, so a missed signal can't hang it.
+    """
+    try:
+        from discord import voice_state as vs
+    except Exception:
+        return
+    cls = getattr(vs, "VoiceConnectionState", None)
+    if cls is None or getattr(cls, "_decipher_patched", False):
+        return
+
+    async def _wait_for_state(self, state, *other_states, timeout=None):
+        states = (state, *other_states)
+        loop = asyncio.get_running_loop()
+        deadline = None if timeout is None else loop.time() + timeout
+        waited = 0
+        while True:
+            if self.state in states:
+                if waited >= 10:
+                    log.info("voice handshake: reached %s by re-checking (the missed-signal workaround)",
+                             self.state.name)
+                return
+            if deadline is not None and loop.time() >= deadline:
+                raise asyncio.TimeoutError()
+            try:
+                await asyncio.wait_for(self._state_event.wait(), 0.1)
+            except asyncio.TimeoutError:
+                waited += 1
+
+    cls._wait_for_state = _wait_for_state
+    cls._decipher_patched = True
+
+
+if nv is not None:
+    _patch_voice_handshake()
+
 try:
     import audioop  # stdlib up to 3.12
 except ImportError:
