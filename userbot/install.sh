@@ -35,7 +35,7 @@ if [ "$write_env" = 1 ]; then
     esac
     read -rp "Model [$MODEL]: " m </dev/tty; MODEL="${m:-$MODEL}"
     read -rsp "API key: " KEY </dev/tty; echo
-    read -rp "Group DM channel IDs, comma-separated (empty = all group DMs): " GROUPS </dev/tty
+    read -rp "Group DM channel IDs, comma-separated (empty = all group DMs): " GROUP_LIST </dev/tty
     cat > "$UB_DIR/.env" <<ENV
 USER_TOKEN=$USER_TOKEN
 LLM_BASE_URL=$BASE
@@ -43,7 +43,7 @@ LLM_API_KEY=$KEY
 LLM_MODEL=$MODEL
 LLM_FALLBACKS=$FALLBACKS
 LLM_TEMPERATURE=0.9
-GROUP_IDS=$GROUPS
+GROUP_IDS=$GROUP_LIST
 TIMEZONE=Europe/Prague
 ENV
     chmod 600 "$UB_DIR/.env"
