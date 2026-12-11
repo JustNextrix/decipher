@@ -658,8 +658,27 @@ AI_OPENERS = re.compile(
     r"oh,? i see|i see|ah,? |well,? )[!,.\s]+", re.I)
 
 
+# sentences that are pure assistant behaviour (offering help, asking for instructions)
+HELPER_WORDS = re.compile(
+    r"\b(need a hand|want me to|should i|let me know|happy to help|here to help|feel free|"
+    r"anything else|how can i help|can i help|ready for whatever|just say the word|"
+    r"m[uů]žu ti s n[eě][cč][ií]m pomoct|chce[sš],? abych)\b", re.I)
+
+
+def drop_helper_sentences(text: str) -> str:
+    out_lines = []
+    for line in text.split("\n"):
+        sentences = re.split(r"(?<=[.!?])\s+", line)  # a dot inside "1.0" is not a sentence end
+        kept = [x for x in sentences if not HELPER_WORDS.search(x)]
+        out_lines.append(" ".join(kept))
+    return "\n".join(out_lines)
+
+
 def humanize(text: str) -> str:
     """Strip the typical AI tells from a reply before it's sent."""
+    stripped = drop_helper_sentences(text).strip()
+    if stripped:  # only if something human is left
+        text = stripped
     text = text.replace("\u2019", "'").replace("\u2018", "'").replace("\u201c", '"').replace("\u201d", '"')
     text = text.replace("\u2026", "...").replace("\u2011", "-")
     text = re.sub(r"\s*[\u2014\u2013]\s*", ", ", text)          # em/en dashes -> comma
@@ -684,7 +703,8 @@ async def send_human(channel, reply: str, replying_to=None) -> None:
     if replying_to is not None:
         # never ping the person it's answering - they're already in the conversation
         reply = re.sub(rf"\s*<@!?{replying_to.id}>\s*", f" {replying_to.display_name} ", reply)
-        reply = re.sub(r"[ \t]{2,}", " ", reply).strip()
+        reply = re.sub(r"[ \t]{2,}", " ", reply)
+        reply = re.sub(r" +([,.!?])", r"\1", reply).strip()
     parts = [p.strip() for p in re.split(r"\n\s*\n", reply) if p.strip()]
     if len(parts) > 3:
         parts = parts[:2] + ["\n\n".join(parts[2:])]
