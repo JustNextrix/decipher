@@ -432,6 +432,12 @@ def build_messages(channel_id: int, me_id: int) -> list[dict]:
 # ---------------------------------------------------------------- LLM
 
 retry_waits: list[float] = []
+cooldown_until: dict[str, float] = {}  # model -> time it's usable again (from its rate-limit answer)
+
+# optional backup provider for when the main one is fully rate-limited (e.g. Gemini's free tier)
+BACKUP_BASE_URL = os.getenv("BACKUP_BASE_URL", "").rstrip("/")
+BACKUP_API_KEY = os.getenv("BACKUP_API_KEY", "")
+BACKUP_MODEL = os.getenv("BACKUP_MODEL", "")
 
 
 def rate_limit_wait(headers, data) -> float:
@@ -467,6 +473,7 @@ async def ask_one(session: aiohttp.ClientSession, model: str, system: str, turns
             if r.status == 429:
                 wait = rate_limit_wait(r.headers, data)
                 retry_waits.append(wait)
+                cooldown_until[f"{base_url}|{model}"] = time.time() + wait
                 log.warning("%s is rate-limited (free tier limit hit), resets in ~%.0fs", model, wait)
                 return None
             if r.status == 400 and "reasoning" in str(data).lower() and "reasoning_effort" in payload:
@@ -565,15 +572,26 @@ async def ask_llm(session: aiohttp.ClientSession, system: str, turns: list[dict]
                   temperature: float = LLM_TEMPERATURE, models: list[str] | None = None,
                   api: tuple[str, str] | None = None) -> str:
     chain = models or active_models or [LLM_MODEL, *[m for m in LLM_FALLBACKS if m != LLM_MODEL]]
+    base = (api or (LLM_BASE_URL, LLM_API_KEY))[0]
     for round_ in range(2):
         retry_waits.clear()
-        for model in chain:
+        now_t = time.time()
+        ready = [m for m in chain if cooldown_until.get(f"{base}|{m}", 0) <= now_t]
+        for model in ready:
             reply = await ask_one(session, model, system, turns, temperature, api)
             if reply is not None:
                 return reply
-        # everyone is rate-limited: if the soonest reset is close, wait for it and try once more
-        if round_ == 0 and retry_waits and min(retry_waits) <= 25:
-            wait = min(retry_waits) + 1
+        # backup provider (only for normal chat, not image requests to a special vision API)
+        if BACKUP_BASE_URL and BACKUP_MODEL and api is None and \
+                cooldown_until.get(f"{BACKUP_BASE_URL}|{BACKUP_MODEL}", 0) <= time.time():
+            reply = await ask_one(session, BACKUP_MODEL, system, turns, temperature,
+                                  (BACKUP_BASE_URL, BACKUP_API_KEY))
+            if reply is not None:
+                return reply
+        # everyone is resting: if the soonest one is back within 25s, wait for it and try once more
+        soonest = min([cooldown_until.get(f"{base}|{m}", 0) for m in chain]) - time.time()
+        if round_ == 0 and soonest <= 25:
+            wait = max(soonest, 0) + 1
             log.info("all models rate-limited, waiting %.0fs for the limit to reset", wait)
             await asyncio.sleep(wait)
             continue
