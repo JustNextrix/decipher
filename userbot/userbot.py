@@ -408,7 +408,7 @@ def describe(msg: discord.Message) -> str:
     return " ".join(p for p in parts if p) or "[empty message]"
 
 
-def build_messages(channel_id: int, me_id: int) -> list[dict]:
+def build_messages(channel_id: int, me_id: int, max_chars: int | None = None) -> list[dict]:
     """Chat history -> chat turns. Same-role turns are merged (some APIs require alternation)."""
     turns: list[dict] = []
     # newest messages first until the character budget is used up, then back in order
@@ -416,7 +416,7 @@ def build_messages(channel_id: int, me_id: int) -> list[dict]:
     for author_id, name, text in reversed(history[channel_id]):
         text = text if len(text) <= 400 else text[:400] + "..."
         total += len(text) + len(name) + 3
-        if total > HISTORY_CHARS and entries:
+        if total > (max_chars or HISTORY_CHARS) and entries:
             break
         entries.append((author_id, name, text))
     for author_id, name, text in reversed(entries):
@@ -455,14 +455,15 @@ def rate_limit_wait(headers, data) -> float:
 
 
 async def ask_one(session: aiohttp.ClientSession, model: str, system: str, turns: list[dict],
-                  temperature: float = LLM_TEMPERATURE, api: tuple[str, str] | None = None) -> str | None:
+                  temperature: float = LLM_TEMPERATURE, api: tuple[str, str] | None = None,
+                  max_tokens: int = 700) -> str | None:
     """One model. Returns None if that model is rate-limited, so the next one can be tried."""
     base_url, api_key = api or (LLM_BASE_URL, LLM_API_KEY)
     payload = {
         "model": model,
         "messages": [{"role": "system", "content": system}, *turns],
         "temperature": temperature,
-        "max_tokens": 700,
+        "max_tokens": max_tokens,
     }
     # hidden "thinking" makes replies slow and eats the free token budget; a chat reply doesn't need it
     if "gpt-oss" in model:
@@ -576,7 +577,7 @@ async def resolve_models(session: aiohttp.ClientSession) -> None:
 
 async def ask_llm(session: aiohttp.ClientSession, system: str, turns: list[dict],
                   temperature: float = LLM_TEMPERATURE, models: list[str] | None = None,
-                  api: tuple[str, str] | None = None) -> str:
+                  api: tuple[str, str] | None = None, max_tokens: int = 700) -> str:
     chain = models or active_models or [LLM_MODEL, *[m for m in LLM_FALLBACKS if m != LLM_MODEL]]
     base = (api or (LLM_BASE_URL, LLM_API_KEY))[0]
     for round_ in range(2):
@@ -584,14 +585,14 @@ async def ask_llm(session: aiohttp.ClientSession, system: str, turns: list[dict]
         now_t = time.time()
         ready = [m for m in chain if cooldown_until.get(f"{base}|{m}", 0) <= now_t]
         for model in ready:
-            reply = await ask_one(session, model, system, turns, temperature, api)
+            reply = await ask_one(session, model, system, turns, temperature, api, max_tokens)
             if reply is not None:
                 return reply
         # backup provider (only for normal chat, not image requests to a special vision API)
         if BACKUP_BASE_URL and BACKUP_MODEL and api is None and \
                 cooldown_until.get(f"{BACKUP_BASE_URL}|{BACKUP_MODEL}", 0) <= time.time():
             reply = await ask_one(session, BACKUP_MODEL, system, turns, temperature,
-                                  (BACKUP_BASE_URL, BACKUP_API_KEY))
+                                  (BACKUP_BASE_URL, BACKUP_API_KEY), max_tokens)
             if reply is not None:
                 return reply
         # everyone is resting: if the soonest one is back within 25s, wait for it and try once more

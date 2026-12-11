@@ -95,7 +95,8 @@ TTS_MODEL = os.getenv("TTS_MODEL", "canopylabs/orpheus-v1-english")
 TTS_VOICE = os.getenv("TTS_VOICE", "troy")
 EDGE_VOICE_EN = os.getenv("EDGE_VOICE_EN", "en-US-AndrewNeural")
 EDGE_VOICE_CS = os.getenv("EDGE_VOICE_CS", "cs-CZ-AntoninNeural")
-SILENCE_SECS = float(os.getenv("VOICE_SILENCE_SECS", "0.8"))   # pause that ends a sentence
+SILENCE_SECS = float(os.getenv("VOICE_SILENCE_SECS", "0.7"))   # pause that ends a sentence
+VOICE_CONTEXT_CHARS = int(os.getenv("VOICE_CONTEXT_CHARS", "2500"))  # less to read = faster answers
 FOLLOWUP_SECS = float(os.getenv("VOICE_FOLLOWUP_SECS", "10"))  # window after it finished talking
 FOLLOWUP_MAX = int(os.getenv("VOICE_FOLLOWUP_MAX", "2"))        # sentences without its name, then name again
 MIN_SPEECH_SECS = 0.5
@@ -376,7 +377,9 @@ class VoiceSession:
     # ------------------------------------------------------------ hear -> think -> talk
 
     async def _handle_speech(self, uid: int, pcm: bytes) -> None:
+        self.t_start = time.monotonic()
         text = await self._transcribe(pcm)
+        self.t_heard = time.monotonic()
         if not text:
             return
         user = ub.client.get_user(uid) or await ub.client.fetch_user(uid)
@@ -408,12 +411,16 @@ class VoiceSession:
             "- if it was obviously not meant for you, reply with just: ...\n"
         ) + ("They did NOT say your name this time, they might be talking to someone else in the call. "
              "Only answer if it's clearly still directed at you, otherwise reply with just: ...\n" if followup else "")
+        t_think = time.monotonic()
         try:
-            raw = await ub.ask_llm(ub.http, system, ub.build_messages(self.cid, ub.client.user.id),
-                                   ub.heat_temperature(self.cid))
+            raw = await ub.ask_llm(ub.http, system,
+                                   ub.build_messages(self.cid, ub.client.user.id, VOICE_CONTEXT_CHARS),
+                                   ub.heat_temperature(self.cid), max_tokens=250)
         except Exception:
             log.exception("voice: couldn't think")
             return
+        self.t_thought = time.monotonic()
+        self.think_secs = self.t_thought - t_think
         reply = ub.apply_memory_tags(self.cid, raw, user.id)
         reply = ub.humanize(reply)
         reply = re.sub(r"<@!?\d+>", "", reply)
@@ -430,15 +437,22 @@ class VoiceSession:
         self.last_spoke_to[user.id] = time.time()  # follow-up window starts when it stops talking
 
     async def _speak(self, text: str) -> None:
+        t_tts = time.monotonic()
         path = await self._tts(text[:400])
         if not path or not self.vc:
             return
+        t_voice = time.monotonic()
         done = asyncio.Event()
         loop = asyncio.get_running_loop()
         try:
             while self.vc.is_playing():
                 await asyncio.sleep(0.1)
             self.vc.play(nv.FFmpegPCMAudio(path), after=lambda e: loop.call_soon_threadsafe(done.set))
+            start = getattr(self, "t_start", t_tts)
+            log.info("answer timing: %.1fs silence wait + %.1fs hearing + %.1fs thinking + %.1fs voice = "
+                     "%.1fs until it starts talking",
+                     SILENCE_SECS, getattr(self, "t_heard", start) - start, getattr(self, "think_secs", 0.0),
+                     t_voice - t_tts, SILENCE_SECS + time.monotonic() - start)
             await asyncio.wait_for(done.wait(), timeout=60)
         except Exception:
             log.exception("voice: couldn't play audio")
