@@ -433,6 +433,44 @@ def build_messages(channel_id: int, me_id: int, max_chars: int | None = None) ->
 # ---------------------------------------------------------------- LLM
 
 retry_waits: list[float] = []
+model_limits: dict[str, dict] = {}  # model -> last seen x-ratelimit-* headers
+
+
+def remember_limits(model: str, headers) -> None:
+    h = {k.lower(): v for k, v in headers.items() if k.lower().startswith("x-ratelimit")}
+    if h:
+        h["seen_at"] = time.time()
+        model_limits[model] = h
+
+
+def limits_text() -> str:
+    now = time.time()
+    lines = ["**brain limits**"]
+    models = list(dict.fromkeys([*active_models, *BACKUP_MODELS]))
+    for mdl in models:
+        key = next((k for k in cooldown_until if k.endswith("|" + mdl)), None)
+        resting = cooldown_until.get(key, 0) - now if key else 0
+        state = f"OUT for {resting / 60:.0f} min" if resting > 60 else (f"out for {resting:.0f}s" if resting > 0 else "ok")
+        lim = model_limits.get(mdl)
+        detail = ""
+        if lim:
+            req = lim.get("x-ratelimit-remaining-requests"), lim.get("x-ratelimit-limit-requests")
+            tok = lim.get("x-ratelimit-remaining-tokens"), lim.get("x-ratelimit-limit-tokens")
+            if req[0]:
+                detail += f" | requests left today: {req[0]}/{req[1]}"
+            if tok[0]:
+                detail += f" | tokens left this min: {tok[0]}/{tok[1]}"
+            detail += f" (as of {int((now - lim['seen_at']) / 60)} min ago)"
+        else:
+            detail = " | not used since restart"
+        lines.append(f"`{mdl.split('/')[-1]}`: {state}{detail}")
+    try:
+        import voice as _v
+        ears = [f"`{m}`: " + ("OUT" if _v.ears_cooldown.get(m, 0) > now else "ok") for m in _v.STT_MODELS]
+        lines.append("**ears** " + ", ".join(ears))
+    except Exception:
+        pass
+    return "\n".join(lines)
 cooldown_until: dict[str, float] = {}  # model -> time it's usable again (from its rate-limit answer)
 
 # optional backup provider for when the main one is fully rate-limited (e.g. Gemini's free tier)
@@ -478,6 +516,7 @@ async def ask_one(session: aiohttp.ClientSession, model: str, system: str, turns
         async with session.post(f"{base_url}/chat/completions", json=payload, headers=headers,
                                 timeout=aiohttp.ClientTimeout(total=90)) as r:
             data = await r.json(content_type=None)
+            remember_limits(model, r.headers)
             if r.status == 429:
                 wait = rate_limit_wait(r.headers, data)
                 retry_waits.append(wait)
@@ -1215,6 +1254,9 @@ async def on_message(msg: discord.Message):
         return
     if msg.content.strip().lower() == "!status" and msg.author.id == OWNER_ID:
         await msg.channel.send(status_text(cid))
+        return
+    if msg.content.strip().lower() == "!limits" and msg.author.id == OWNER_ID:
+        await msg.channel.send(limits_text())
         return
     if msg.content.strip().lower().startswith("!forgive") and msg.author.id == OWNER_ID:
         await forgive(msg)
