@@ -407,17 +407,18 @@ def build_messages(channel_id: int, me_id: int) -> list[dict]:
 # ---------------------------------------------------------------- LLM
 
 async def ask_one(session: aiohttp.ClientSession, model: str, system: str, turns: list[dict],
-                  temperature: float = LLM_TEMPERATURE) -> str | None:
+                  temperature: float = LLM_TEMPERATURE, api: tuple[str, str] | None = None) -> str | None:
     """One model. Returns None if that model is rate-limited, so the next one can be tried."""
+    base_url, api_key = api or (LLM_BASE_URL, LLM_API_KEY)
     payload = {
         "model": model,
         "messages": [{"role": "system", "content": system}, *turns],
         "temperature": temperature,
         "max_tokens": 600,
     }
-    headers = {"Authorization": f"Bearer {LLM_API_KEY}", "Content-Type": "application/json"}
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
     for attempt in range(2):
-        async with session.post(f"{LLM_BASE_URL}/chat/completions", json=payload, headers=headers,
+        async with session.post(f"{base_url}/chat/completions", json=payload, headers=headers,
                                 timeout=aiohttp.ClientTimeout(total=90)) as r:
             data = await r.json(content_type=None)
             if r.status == 429:
@@ -443,7 +444,35 @@ active_models: list[str] = []
 # models that can see images, best first (Groq: the Llama 4 ones)
 VISION_PREF = ["llama-4-maverick", "llama-4-scout", "claude-sonnet", "claude-haiku", "gemini", "gpt-4o", "vision"]
 VISION_MODEL = os.getenv("VISION_MODEL", "")
+# optional separate provider just for images (e.g. Google Gemini's free tier); empty = same as chat
+VISION_BASE_URL = os.getenv("VISION_BASE_URL", "").rstrip("/")
+VISION_API_KEY = os.getenv("VISION_API_KEY", "")
+VISION_API = (VISION_BASE_URL, VISION_API_KEY) if VISION_BASE_URL else None
+# 8x8 red PNG, used to test which models can actually see
+TEST_PNG = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAX0lEQVR4nO3PQQ0AIBDAMMC/50MEj4ZkVbDtWX87OuBVA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgNaA9oFUoUBf3Xr7AgAAAAASUVORK5CYII="
 vision_models: list[str] = []
+
+
+async def can_see(session: aiohttp.ClientSession, model: str) -> bool:
+    turns = [{"role": "user", "content": [
+        {"type": "text", "text": "What colour is this image? One word."},
+        {"type": "image_url", "image_url": {"url": TEST_PNG}}]}]
+    payload = {"model": model, "messages": turns, "max_tokens": 20, "temperature": 0}
+    try:
+        async with session.post(f"{LLM_BASE_URL}/chat/completions", json=payload,
+                                headers={"Authorization": f"Bearer {LLM_API_KEY}"},
+                                timeout=aiohttp.ClientTimeout(total=30)) as r:
+            data = await r.json(content_type=None)
+            if r.status != 200:
+                log.info("%s can't see images (%s)", model, r.status)
+                return False
+            answer = (data["choices"][0]["message"]["content"] or "").lower()
+            ok = "red" in answer
+            log.info("%s image test answered %r -> %s", model, answer[:40], "can see" if ok else "can't see")
+            return ok
+    except Exception as e:
+        log.info("%s image test failed: %s", model, e)
+        return False
 
 
 async def resolve_models(session: aiohttp.ClientSession) -> None:
@@ -469,19 +498,26 @@ async def resolve_models(session: aiohttp.ClientSession) -> None:
     if missing:
         log.warning("not available on this API (skipped): %s", ", ".join(missing))
     log.info("model order: %s", " -> ".join(active_models))
-    vision_models = [VISION_MODEL] if VISION_MODEL else []
-    for pref in VISION_PREF:
-        for mid in sorted(ids):
-            if pref in mid.lower() and mid not in vision_models:
+    if VISION_API:  # separate image provider configured: trust its model
+        vision_models = [VISION_MODEL] if VISION_MODEL else []
+    else:
+        # try a tiny test image on each candidate; whoever answers can see
+        candidates = ([VISION_MODEL] if VISION_MODEL else []) + \
+            [m for p in VISION_PREF for m in sorted(ids) if p in m.lower()] + chain
+        vision_models = []
+        for mid in dict.fromkeys(candidates):
+            if len(vision_models) >= 3 or not mid:
+                break
+            if await can_see(session, mid):
                 vision_models.append(mid)
-    vision_models = vision_models[:3]
     log.info("vision models: %s", " -> ".join(vision_models) or "none (images will be ignored)")
 
 
 async def ask_llm(session: aiohttp.ClientSession, system: str, turns: list[dict],
-                  temperature: float = LLM_TEMPERATURE, models: list[str] | None = None) -> str:
+                  temperature: float = LLM_TEMPERATURE, models: list[str] | None = None,
+                  api: tuple[str, str] | None = None) -> str:
     for model in models or active_models or [LLM_MODEL, *[m for m in LLM_FALLBACKS if m != LLM_MODEL]]:
-        reply = await ask_one(session, model, system, turns, temperature)
+        reply = await ask_one(session, model, system, turns, temperature, api)
         if reply is not None:
             return reply
     raise RuntimeError("every model is rate-limited or failing")
@@ -862,7 +898,8 @@ async def respond(msgs: list) -> None:
                 if images:
                     try:
                         raw = await ask_llm(http, build_system(cid, msg.author) + nudge,
-                                            with_images(turns, images), heat_temperature(cid), vision_models)
+                                            with_images(turns, images), heat_temperature(cid), vision_models,
+                                            VISION_API)
                     except Exception:
                         log.warning("vision models failed, answering without seeing the image")
                 if raw is None:
