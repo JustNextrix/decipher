@@ -309,7 +309,7 @@ def schedules_text(channel_id: int) -> str:
     )
 
 
-def build_system(channel_id: int, tagger) -> str:
+def build_system(channel_id: int, tagger, tagged: bool = True) -> str:
     persona = PERSONA_FILE.read_text(encoding="utf-8") if PERSONA_FILE.exists() else "You are Decipher."
     mems = memories_for(channel_id)
     people = people_in(channel_id)
@@ -353,8 +353,8 @@ def build_system(channel_id: int, tagger) -> str:
             f"Other notes (group, self...):\n{other_text}\n\n"
             f"Your pending scheduled messages:\n{schedules_text(channel_id)}\n\n"
             f"Current argument heat: {heat[channel_id]}/3\n\n"
-            f"You were just tagged by {who}. Reply to them (the latest message), "
-            f"treating them the way your feelings and notes about them say.\n")
+            + (f"You were just tagged by {who}. Reply to them (the latest message), "
+               f"treating them the way your feelings and notes about them say.\n" if tagged else ""))
 
 
 def label(user) -> str:
@@ -591,7 +591,7 @@ async def fire_schedule(row: sqlite3.Row) -> None:
             person = types.SimpleNamespace(id=p["user_id"], name=p["username"], display_name=p["display_name"])
     late = int(time.time()) - row["due_at"]
     target = person or types.SimpleNamespace(id=0, name="everyone", display_name="the whole chat")
-    system = build_system(cid, target) + (
+    system = build_system(cid, target, tagged=False) + (
         f"\nIMPORTANT: nobody tagged you. It's time for a message YOU scheduled earlier.\n"
         f"Your note: {row['text']}\n"
         f"It's for: {'the whole chat' if not person else person.display_name}.\n"
