@@ -17,6 +17,7 @@ import pathlib
 import random
 import re
 import sqlite3
+import subprocess
 import time
 from collections import defaultdict, deque
 from datetime import datetime
@@ -365,6 +366,47 @@ async def ask_llm(session: aiohttp.ClientSession, system: str, turns: list[dict]
 
 # ---------------------------------------------------------------- discord
 
+STARTED_AT = time.time()
+
+
+def git_info() -> str:
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(HERE.parent), "log", "-1", "--format=%h|%s|%ct"],
+            capture_output=True, text=True, timeout=5,
+        ).stdout.strip()
+        commit, subject, ts = out.split("|", 2)
+        when = datetime.fromtimestamp(int(ts), TIMEZONE).strftime("%Y-%m-%d %H:%M")
+        return f"`{commit}` - {subject}\nupdated {when}"
+    except Exception:
+        return "unknown (git not available)"
+
+
+def uptime() -> str:
+    secs = int(time.time() - STARTED_AT)
+    d, secs = divmod(secs, 86400)
+    h, secs = divmod(secs, 3600)
+    m, _ = divmod(secs, 60)
+    return " ".join(f"{v}{u}" for v, u in ((d, "d"), (h, "h"), (m, "m")) if v) or "<1m"
+
+
+def status_text(channel_id: int) -> str:
+    mems = db.execute("SELECT COUNT(*) FROM memories WHERE channel_id=?", (channel_id,)).fetchone()[0]
+    all_mems = db.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
+    ppl = db.execute("SELECT COUNT(*) FROM people WHERE channel_id=?", (channel_id,)).fetchone()[0]
+    models = active_models or [LLM_MODEL]
+    groups = [c for c in client.private_channels if isinstance(c, discord.GroupChannel) and is_watched(c)]
+    return (
+        "**decipher status**\n"
+        f"version: {git_info()}\n"
+        f"uptime: {uptime()}\n"
+        f"model: {models[0]}" + (f" (backups: {len(models) - 1})" if len(models) > 1 else "") + "\n"
+        f"temperature: {heat_temperature(channel_id):.2f} (argument heat {heat[channel_id]}/3)\n"
+        f"memory here: {mems} notes, {ppl} people known ({all_mems} notes total)\n"
+        f"watching: {len(groups)} group(s) + your DMs"
+    )
+
+
 client = discord.Client()
 history: dict[int, deque] = defaultdict(lambda: deque(maxlen=HISTORY_LEN))
 seeded: set[int] = set()
@@ -441,6 +483,9 @@ async def on_message(msg: discord.Message):
         history[cid].append(entry)
 
     if msg.author.id == client.user.id:
+        return
+    if msg.content.strip().lower() == "!status" and msg.author.id == OWNER_ID:
+        await msg.channel.send(status_text(cid))
         return
     tagged = is_tagged(msg)
     see_person(cid, msg.author, tagged)
