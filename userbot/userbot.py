@@ -47,7 +47,7 @@ ARGUE_TEMPERATURE = float(os.getenv("ARGUE_TEMPERATURE", "1.25"))
 GROUP_IDS = {int(x) for x in os.getenv("GROUP_IDS", "").replace(" ", "").split(",") if x}
 TIMEZONE = ZoneInfo(os.getenv("TIMEZONE", "Europe/Prague"))
 HISTORY_LEN = int(os.getenv("HISTORY_LEN", "100"))     # messages of context it sees
-HISTORY_CHARS = int(os.getenv("HISTORY_CHARS", "8000"))  # cap so big chats stay inside free token limits
+HISTORY_CHARS = int(os.getenv("HISTORY_CHARS", "6000"))  # cap so big chats stay inside free token limits
 MAX_MEMORIES = int(os.getenv("MAX_MEMORIES", "120"))   # notes it sees in its prompt
 OWNER_ID = int(os.getenv("OWNER_ID", "578263492629626922"))  # Daniel / Nextrix, the creator
 
@@ -431,6 +431,22 @@ def build_messages(channel_id: int, me_id: int) -> list[dict]:
 
 # ---------------------------------------------------------------- LLM
 
+retry_waits: list[float] = []
+
+
+def rate_limit_wait(headers, data) -> float:
+    """How long until the limit resets, from the retry-after header or 'try again in 7.5s'."""
+    try:
+        return float(headers.get("retry-after"))
+    except (TypeError, ValueError):
+        pass
+    m = re.search(r"try again in (?:(\d+)m)?([\d.]+)s", str(data))
+    if m:
+        return int(m.group(1) or 0) * 60 + float(m.group(2))
+    m = re.search(r"try again in (\d+)m", str(data))
+    return int(m.group(1)) * 60 if m else 60.0
+
+
 async def ask_one(session: aiohttp.ClientSession, model: str, system: str, turns: list[dict],
                   temperature: float = LLM_TEMPERATURE, api: tuple[str, str] | None = None) -> str | None:
     """One model. Returns None if that model is rate-limited, so the next one can be tried."""
@@ -439,16 +455,23 @@ async def ask_one(session: aiohttp.ClientSession, model: str, system: str, turns
         "model": model,
         "messages": [{"role": "system", "content": system}, *turns],
         "temperature": temperature,
-        "max_tokens": 600,
+        "max_tokens": 700,
     }
+    if "gpt-oss" in model:
+        payload["reasoning_effort"] = "low"  # hidden thinking eats the free token budget
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
-    for attempt in range(2):
+    for attempt in range(3):
         async with session.post(f"{base_url}/chat/completions", json=payload, headers=headers,
                                 timeout=aiohttp.ClientTimeout(total=90)) as r:
             data = await r.json(content_type=None)
             if r.status == 429:
-                log.warning("%s is rate-limited (free tier limit hit)", model)
+                wait = rate_limit_wait(r.headers, data)
+                retry_waits.append(wait)
+                log.warning("%s is rate-limited (free tier limit hit), resets in ~%.0fs", model, wait)
                 return None
+            if r.status == 400 and "reasoning" in str(data).lower() and "reasoning_effort" in payload:
+                payload.pop("reasoning_effort")  # this model doesn't take it, try without
+                continue
             if r.status >= 500:
                 await asyncio.sleep(3)
                 continue
@@ -541,10 +564,20 @@ async def resolve_models(session: aiohttp.ClientSession) -> None:
 async def ask_llm(session: aiohttp.ClientSession, system: str, turns: list[dict],
                   temperature: float = LLM_TEMPERATURE, models: list[str] | None = None,
                   api: tuple[str, str] | None = None) -> str:
-    for model in models or active_models or [LLM_MODEL, *[m for m in LLM_FALLBACKS if m != LLM_MODEL]]:
-        reply = await ask_one(session, model, system, turns, temperature, api)
-        if reply is not None:
-            return reply
+    chain = models or active_models or [LLM_MODEL, *[m for m in LLM_FALLBACKS if m != LLM_MODEL]]
+    for round_ in range(2):
+        retry_waits.clear()
+        for model in chain:
+            reply = await ask_one(session, model, system, turns, temperature, api)
+            if reply is not None:
+                return reply
+        # everyone is rate-limited: if the soonest reset is close, wait for it and try once more
+        if round_ == 0 and retry_waits and min(retry_waits) <= 25:
+            wait = min(retry_waits) + 1
+            log.info("all models rate-limited, waiting %.0fs for the limit to reset", wait)
+            await asyncio.sleep(wait)
+            continue
+        break
     raise RuntimeError("every model is rate-limited or failing")
 
 # ---------------------------------------------------------------- discord
