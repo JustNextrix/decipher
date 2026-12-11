@@ -46,7 +46,8 @@ ARGUE_TEMPERATURE = float(os.getenv("ARGUE_TEMPERATURE", "1.25"))
 # comma-separated group DM channel IDs; empty = every group DM the alt is in
 GROUP_IDS = {int(x) for x in os.getenv("GROUP_IDS", "").replace(" ", "").split(",") if x}
 TIMEZONE = ZoneInfo(os.getenv("TIMEZONE", "Europe/Prague"))
-HISTORY_LEN = int(os.getenv("HISTORY_LEN", "40"))      # messages of context it sees
+HISTORY_LEN = int(os.getenv("HISTORY_LEN", "100"))     # messages of context it sees
+HISTORY_CHARS = int(os.getenv("HISTORY_CHARS", "12000"))  # cap so big chats stay inside free token limits
 MAX_MEMORIES = int(os.getenv("MAX_MEMORIES", "120"))   # notes it sees in its prompt
 OWNER_ID = int(os.getenv("OWNER_ID", "578263492629626922"))  # Daniel / Nextrix, the creator
 
@@ -409,7 +410,15 @@ def describe(msg: discord.Message) -> str:
 def build_messages(channel_id: int, me_id: int) -> list[dict]:
     """Chat history -> chat turns. Same-role turns are merged (some APIs require alternation)."""
     turns: list[dict] = []
-    for author_id, name, text in history[channel_id]:
+    # newest messages first until the character budget is used up, then back in order
+    entries, total = [], 0
+    for author_id, name, text in reversed(history[channel_id]):
+        text = text if len(text) <= 400 else text[:400] + "..."
+        total += len(text) + len(name) + 3
+        if total > HISTORY_CHARS and entries:
+            break
+        entries.append((author_id, name, text))
+    for author_id, name, text in reversed(entries):
         role = "assistant" if author_id == me_id else "user"
         content = text if role == "assistant" else f"{name}: {text}"
         if turns and turns[-1]["role"] == role:
