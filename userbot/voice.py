@@ -193,12 +193,13 @@ VOICE_PERSONA_SECTIONS = ("Background", "ICONIC", "SASS", "Arguing", "Hard limit
 def voice_system(cid: int, user) -> str:
     """A slimmer version of the text prompt: spoken answers need far less, and tokens are the
     free-tier bottleneck. No texting rules, no example messages, short notes."""
-    persona = ub.PERSONA_FILE.read_text(encoding="utf-8") if ub.PERSONA_FILE.exists() else "You are Decipher."
+    persona = ub.persona_text()
     blocks = re.split(r"\n\s*\n", persona)
     kept = [b for b in blocks if b.strip().startswith(VOICE_PERSONA_SECTIONS)]
     persona_text = "\n\n".join(kept) if kept else persona[:2500]
 
-    style = ub.db.execute("SELECT guide FROM styles WHERE channel_id=?", (cid,)).fetchone()
+    style = ub.db.execute("SELECT guide FROM styles WHERE channel_id=?", (cid,)).fetchone() \
+        if ub.persona_flag("group_style") != "off" else None
     style_text = f"\nHow this group talks (match the vibe, in speech):\n{style['guide'][:1200]}\n" if style else ""
 
     mems = ub.memories_for(cid)
@@ -582,7 +583,8 @@ class VoiceSession:
         self.t_thought = time.monotonic()
         self.think_secs = self.t_thought - t_think
         reply = ub.apply_memory_tags(self.cid, raw, user.id)
-        reply = ub.humanize(reply)
+        if ub.persona_flag("filters") != "off":
+            reply = ub.humanize(reply)
         reply = re.sub(r"<@!?\d+>", "", reply)
         reply = re.sub(r"[^\w\s,.!?'\-áčďéěíňóřšťúůýž]", "", reply, flags=re.I)  # no emoji etc
         reply = " ".join(reply.split())

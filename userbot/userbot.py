@@ -52,7 +52,8 @@ HISTORY_CHARS = int(os.getenv("HISTORY_CHARS", "6000"))  # cap so big chats stay
 MAX_MEMORIES = int(os.getenv("MAX_MEMORIES", "120"))   # notes it sees in its prompt
 OWNER_ID = int(os.getenv("OWNER_ID", "578263492629626922"))  # Daniel / Nextrix, the creator
 
-PERSONA_FILE = HERE / "persona.md"
+PERSONA_FILE = HERE / "persona.md"          # the default persona ("decipher")
+PERSONAS_DIR = HERE / "personas"             # extra personas, switch with !persona <name>
 DB_PATH = HERE.parent / "data" / "userbot.db"
 DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 
@@ -83,6 +84,7 @@ db.executescript(
         feeling TEXT NOT NULL DEFAULT '',
         PRIMARY KEY (channel_id, user_id));
     -- reminders / messages it scheduled for itself
+    CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
     -- how each chat talks, learned with !learnstyle
     CREATE TABLE IF NOT EXISTS styles (
         channel_id INTEGER PRIMARY KEY,
@@ -101,6 +103,47 @@ db.executescript(
         created_at INTEGER NOT NULL);"""
 )
 db.commit()
+
+
+def get_setting(key: str, default: str = "") -> str:
+    row = db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+    return row["value"] if row else default
+
+
+def set_setting(key: str, value: str) -> None:
+    db.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (key, value))
+    db.commit()
+
+
+def available_personas() -> list[str]:
+    names = ["decipher"]
+    if PERSONAS_DIR.exists():
+        names += sorted(p.stem for p in PERSONAS_DIR.glob("*.md") if p.stem != "decipher")
+    return names
+
+
+def persona_file() -> pathlib.Path:
+    name = get_setting("persona", "decipher")
+    path = PERSONAS_DIR / f"{name}.md"
+    return path if name != "decipher" and path.exists() else PERSONA_FILE
+
+
+def persona_text() -> str:
+    """The active persona, without its #! setting lines."""
+    f = persona_file()
+    raw = f.read_text(encoding="utf-8") if f.exists() else "You are Decipher."
+    return "\n".join(l for l in raw.splitlines() if not l.startswith("#!")).strip()
+
+
+def persona_flag(name: str, default: str = "on") -> str:
+    """Settings in the persona file, e.g. '#! filters: off'."""
+    f = persona_file()
+    if f.exists():
+        for line in f.read_text(encoding="utf-8").splitlines():
+            m = re.match(rf"#!\s*{name}\s*:\s*(\S+)", line, re.I)
+            if m:
+                return m.group(1).lower()
+    return default
 
 
 def see_person(channel_id: int, user, tagged: bool) -> None:
@@ -177,7 +220,12 @@ heat: dict[int, int] = defaultdict(int)  # per chat: 0 calm .. 3 full argument
 
 
 def heat_temperature(channel_id: int) -> float:
-    return LLM_TEMPERATURE + (ARGUE_TEMPERATURE - LLM_TEMPERATURE) * min(heat[channel_id], 3) / 3
+    try:
+        base = float(persona_flag("temperature", str(LLM_TEMPERATURE)))
+    except ValueError:
+        base = LLM_TEMPERATURE
+    top = max(base, ARGUE_TEMPERATURE if base == LLM_TEMPERATURE else base + 0.15)
+    return base + (top - base) * min(heat[channel_id], 3) / 3
 
 
 FORGET_RE = re.compile(r"<forget\s+id=[\"']?(\d+)[\"']?\s*/?>(?:</forget>)?", re.I)
@@ -335,7 +383,7 @@ def schedules_text(channel_id: int) -> str:
 
 
 def build_system(channel_id: int, tagger, tagged: bool = True) -> str:
-    persona = PERSONA_FILE.read_text(encoding="utf-8") if PERSONA_FILE.exists() else "You are Decipher."
+    persona = persona_text()
     mems = memories_for(channel_id)
     people = people_in(channel_id)
     usernames = {p["username"].lower() for p in people}
@@ -375,7 +423,7 @@ def build_system(channel_id: int, tagger, tagged: bool = True) -> str:
     now = datetime.now(TIMEZONE).strftime("%A %Y-%m-%d %H:%M")
     style = db.execute("SELECT * FROM styles WHERE channel_id=?", (channel_id,)).fetchone()
     style_text = ""
-    if style:
+    if style and persona_flag("group_style") != "off":
         style_text = (
             "\nHOW THIS GROUP TALKS (learned from their real messages - talk like one of them, this beats\n"
             "the generic texting rules above wherever they disagree):\n"
@@ -717,6 +765,7 @@ def status_text(channel_id: int) -> str:
         f"uptime: {uptime()}\n"
         f"model: {models[0]}" + (f" (backups: {len(models) - 1})" if len(models) > 1 else "") + "\n"
         f"eyes: {vision_models[0] if vision_models else 'none'}\n"
+        f"persona: {get_setting('persona', 'decipher')}\n"
         f"temperature: {heat_temperature(channel_id):.2f} (argument heat {heat[channel_id]}/3)\n"
         f"memory here: {mems} notes, {ppl} people known ({all_mems} notes total)\n"
         f"scheduled here: {scheds}\n"
@@ -945,7 +994,10 @@ def split_messages(reply: str) -> list[str]:
 
 async def send_human(channel, reply: str, replying_to=None) -> None:
     """Send like a person texts: typing first, long replies split on blank lines."""
-    reply = humanize(reply) or reply
+    if persona_flag("filters") != "off":
+        reply = humanize(reply) or reply
+    else:
+        reply = outside_code(reply, dedupe).strip() or reply  # only the repeat guard
     reply = outside_code(reply, lambda t: add_pings(channel, t))
     if replying_to is not None:
         # never ping the person it's answering - they're already in the conversation
@@ -1255,6 +1307,20 @@ async def on_message(msg: discord.Message):
     if msg.content.strip().lower() == "!status" and msg.author.id == OWNER_ID:
         await msg.channel.send(status_text(cid))
         return
+    if msg.content.strip().lower().startswith("!persona") and msg.author.id == OWNER_ID:
+        parts = msg.content.split()
+        names = available_personas()
+        if len(parts) < 2:
+            await msg.channel.send(f"persona: **{get_setting('persona', 'decipher')}** "
+                                   f"(available: {', '.join(names)})")
+        elif parts[1].lower() in names:
+            set_setting("persona", parts[1].lower())
+            heat.clear()
+            await msg.channel.send(f"switched to **{parts[1].lower()}**")
+            log.info("persona switched to %s", parts[1].lower())
+        else:
+            await msg.channel.send(f"no persona called {parts[1]} (available: {', '.join(names)})")
+        return
     if msg.content.strip().lower() == "!limits" and msg.author.id == OWNER_ID:
         await msg.channel.send(limits_text())
         return
@@ -1350,7 +1416,8 @@ async def respond(msgs: list) -> None:
                           "Include it this time.\n")
                 continue
             reply = apply_memory_tags(cid, raw, msg.author.id)
-            if reply and not drop_helper_sentences(reply).strip() and attempt < 2:
+            if reply and persona_flag("filters") != "off" and not drop_helper_sentences(reply).strip() \
+                    and attempt < 2:
                 log.warning("reply was pure assistant talk, retrying: %r", reply[:200])
                 nudge += ("\nYour last answer sounded like an assistant offering to do things for them "
                           f"(\"{reply[:120]}\"). You're their friend, not their entertainer. "
