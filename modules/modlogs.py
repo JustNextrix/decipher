@@ -6,7 +6,7 @@ from discord.ext import commands
 
 from modules._util import COLOR, fmt_duration, send_log
 
-LOGGED_MODULES = {"Moderation", "Jail", "Feedback", "Builder"}
+LOGGED_MODULES = {"Moderation", "Jail", "Tickets", "Builder"}
 LOGGED_COMMANDS = {"announce"}
 
 
