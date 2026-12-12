@@ -67,7 +67,7 @@ class Core(commands.Cog, name="Utility"):
             e.set_footer(text="<> required · [] optional")
             return await ctx.send(embed=e)
 
-        e = embed(f"`{prefix}commands <command>` for details.", title="decipher")
+        e = embed(f"`{prefix}commands <command>` for details.", title="azi")
         for cog_name, cog in sorted(self.bot.cogs.items()):
             cmds = sorted((c for c in cog.get_commands() if not c.hidden), key=lambda c: c.name)
             if not cmds or (ctx.guild and not module_enabled(ctx.guild.id, cog_name)):
@@ -103,7 +103,7 @@ class Core(commands.Cog, name="Utility"):
             await ctx.send(embed=embed(f"Posted in {channel.mention}."))
 
     # ---------- !version ----------
-    @commands.command(aliases=["about"], help="Shows which version of Decipher is running")
+    @commands.command(aliases=["about"], help="Shows which version of Azi is running")
     async def version(self, ctx: commands.Context):
         try:
             out = subprocess.run(["git", "log", "-1", "--format=%h|%s|%cr"], capture_output=True,
@@ -112,10 +112,10 @@ class Core(commands.Cog, name="Utility"):
             text = f"`{commit}` · {when}\n{subject}"
         except Exception:
             text = "Unknown version (not running from git)."
-        await ctx.send(embed=embed(text, title="decipher"))
+        await ctx.send(embed=embed(text, title="azi"))
 
     # ---------- !system ----------
-    @commands.command(aliases=["sys", "specs", "neofetch"], help="Shows what machine Decipher runs on")
+    @commands.command(aliases=["sys", "specs", "neofetch"], help="Shows what machine Azi runs on")
     async def system(self, ctx: commands.Context):
         osr = dict(line.split("=", 1) for line in _read("/etc/os-release").splitlines() if "=" in line)
         os_name = osr.get("PRETTY_NAME", platform.system()).strip('"')
@@ -148,10 +148,9 @@ class Core(commands.Cog, name="Utility"):
             ("python", f"{platform.python_version()} · discord.py {discord.__version__}"),
             ("latency", f"{round(self.bot.latency * 1000)} ms · {len(self.bot.guilds)} server(s)"),
         ]
-        # labels fade through the spectrum, like light through the glass butterfly
-        prism = [31, 31, 33, 33, 32, 32, 36, 36, 34, 34, 35, 35]
-        head = f"decipher@{platform.node()}"
-        body = "\n".join(f"\u001b[1;{prism[i % len(prism)]}m{k:<8}\u001b[0m {v}" for i, (k, v) in enumerate(rows))
+        # labels in Azi blue, values in plain white
+        head = f"azi@{platform.node()}"
+        body = "\n".join(f"\u001b[1;34m{k:<8}\u001b[0m {v}" for k, v in rows)
         text = f"```ansi\n\u001b[1;37m{head}\u001b[0m\n{'─' * len(head)}\n{body}\n```"
         await ctx.send(embed=discord.Embed(description=text, color=COLOR))
 

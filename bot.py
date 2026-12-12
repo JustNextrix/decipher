@@ -1,4 +1,4 @@
-"""Decipher - entry point. Loads every module in ./modules automatically."""
+"""Azi - entry point. Loads every module in ./modules automatically."""
 import logging
 import os
 import pathlib
@@ -9,13 +9,13 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-BOT_NAME = "Decipher"
+BOT_NAME = "Azi"
 TOKEN = os.getenv("DISCORD_TOKEN")
 PREFIX = os.getenv("PREFIX", "!")
 BASE = pathlib.Path(__file__).resolve().parent
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
-log = logging.getLogger("decipher")
+log = logging.getLogger("azi")
 
 intents = discord.Intents.default()
 intents.message_content = True  # needed for prefix commands like !warn
@@ -53,7 +53,7 @@ class Bot(commands.Bot):
                 log.exception("Failed to load module: %s", ext)
 
     async def on_ready(self):
-        log.info("Decipher is online as %s (ID %s) in %d servers", self.user, self.user.id, len(self.guilds))
+        log.info("Azi is online as %s (ID %s) in %d servers", self.user, self.user.id, len(self.guilds))
         await self.change_presence(activity=discord.Game(f"{PREFIX}commands"))
 
 

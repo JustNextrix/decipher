@@ -52,13 +52,13 @@ class Booster(commands.Cog, name="Booster Perks"):
             guild = ctx.guild
             # sit right above the Nitro Booster role so the colour shows
             anchor = guild.premium_subscriber_role
-            role = await guild.create_role(name=ctx.author.display_name[:100], reason="Decipher: booster role")
+            role = await guild.create_role(name=ctx.author.display_name[:100], reason="Azi: booster role")
             if anchor and anchor.position + 1 < guild.me.top_role.position:
                 try:
                     await role.edit(position=anchor.position + 1)
                 except discord.HTTPException:
                     pass
-            await ctx.author.add_roles(role, reason="Decipher: booster role")
+            await ctx.author.add_roles(role, reason="Azi: booster role")
             db.execute("INSERT OR REPLACE INTO booster_roles (guild_id, user_id, role_id) VALUES (?,?,?)",
                        (guild.id, ctx.author.id, role.id))
             db.commit()
@@ -80,7 +80,7 @@ class Booster(commands.Cog, name="Booster Perks"):
     async def rename(self, ctx: commands.Context, *, name: str):
         role = await self.own_role(ctx)
         if role:
-            await role.edit(name=name[:100], reason="Decipher: booster rename")
+            await role.edit(name=name[:100], reason="Azi: booster rename")
             await ctx.send(embed=embed(f"Renamed to {role.mention}."))
 
     @boosterrole.command(aliases=["colour"], help="Sets your booster role color", usage="<#hex>")
@@ -91,7 +91,7 @@ class Booster(commands.Cog, name="Booster Perks"):
         m = HEX.match(hex_code)
         if not m:
             return await ctx.send(embed=embed("Use a hex color like `#9b59b6`."))
-        await role.edit(colour=discord.Colour(int(m.group(1), 16)), reason="Decipher: booster color")
+        await role.edit(colour=discord.Colour(int(m.group(1), 16)), reason="Azi: booster color")
         await ctx.send(embed=discord.Embed(description=f"Color set for {role.mention}.",
                                            color=discord.Colour(int(m.group(1), 16))))
 
@@ -109,7 +109,7 @@ class Booster(commands.Cog, name="Booster Perks"):
         else:
             return await ctx.send(embed=embed("Give an emoji or attach an image."))
         try:
-            await role.edit(display_icon=icon, reason="Decipher: booster icon")
+            await role.edit(display_icon=icon, reason="Azi: booster icon")
         except (discord.HTTPException, ValueError):
             return await ctx.send(embed=embed("Discord didn't accept that icon. Use a normal emoji or a PNG/JPG."))
         await ctx.send(embed=embed(f"Icon set for {role.mention}."))
@@ -119,7 +119,7 @@ class Booster(commands.Cog, name="Booster Perks"):
         role = await self.own_role(ctx)
         if role is None:
             return
-        await role.delete(reason="Decipher: booster role removed")
+        await role.delete(reason="Azi: booster role removed")
         db.execute("DELETE FROM booster_roles WHERE guild_id=? AND user_id=?", (ctx.guild.id, ctx.author.id))
         db.commit()
         await ctx.send(embed=embed("Your booster role is gone."))
@@ -131,7 +131,7 @@ class Booster(commands.Cog, name="Booster Perks"):
             role = self.get_role(after)
             if role:
                 try:
-                    await role.delete(reason="Decipher: stopped boosting")
+                    await role.delete(reason="Azi: stopped boosting")
                 except discord.HTTPException:
                     pass
             db.execute("DELETE FROM booster_roles WHERE guild_id=? AND user_id=?", (after.guild.id, after.id))
