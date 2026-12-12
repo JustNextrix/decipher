@@ -23,6 +23,8 @@ fi
 # Azi's voice needs ffmpeg to play audio
 command -v ffmpeg >/dev/null || DEBIAN_FRONTEND=noninteractive apt-get install -y -q ffmpeg >/dev/null 2>&1 \
     || echo "couldn't install ffmpeg (Azi's voice needs it)"
+dpkg -s libopus0 >/dev/null 2>&1 || DEBIAN_FRONTEND=noninteractive apt-get install -y -q libopus0 >/dev/null 2>&1 \
+    || echo "couldn't install libopus0 (Azi's voice needs it)"
 as_user "$APP_DIR/venv/bin/pip" install -q -r requirements.txt
 systemctl restart decipher
 

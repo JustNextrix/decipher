@@ -56,7 +56,7 @@ SECTIONS = [
     ("jail", "Jail", "moderate_members", "Jail role and channel"),
     ("tickets", "Tickets", "moderate_members", "Ticket category, panel and logs"),
     ("agent", "Agent", "manage_guild", "Talking to Azi and letting her manage the server"),
-    ("voice", "Voice", "manage_guild", "Azi joins calls and says who joined"),
+    ("voice", "Voice", "manage_guild", "Azi joins calls, says who joined and talks with people"),
     ("cases", "Cases", "moderate_members", "Every moderation action"),
     ("warnings", "Warnings", "moderate_members", "All warnings"),
     ("transcripts", "Transcripts", "moderate_members", "Jail and ticket conversations"),
@@ -536,6 +536,7 @@ class Dashboard(commands.Cog, name="Dashboard"):
             on = " checked" if g("voice_enabled", False) else ""
             joins = " checked" if g("voice_announce_joins", True) else ""
             leaves = " checked" if g("voice_announce_leaves", False) else ""
+            talk = " checked" if g("voice_assistant", False) else ""
             chans = set(g("voice_channel_ids", []) or [])
             opts = "".join(f'<option value="{c.id}"{" selected" if c.id in chans else ""}>{esc(c.name)}</option>'
                            for c in guild.voice_channels)
@@ -546,11 +547,15 @@ class Dashboard(commands.Cog, name="Dashboard"):
                     f'Join voice channels when people are in them</label>'
                     f'<label class="check"><input type="checkbox" name="voice_announce_joins" value="1"{joins}> Say who joined</label>'
                     f'<label class="check"><input type="checkbox" name="voice_announce_leaves" value="1"{leaves}> Say who left</label>'
+                    f'<label class="check"><input type="checkbox" name="voice_assistant" value="1"{talk}> Talk with people: '
+                    f'listen for "Azi" in the call and answer, like the userbot</label>'
                     f'<label>Voice channels <small>· none selected means all of them</small></label>'
                     f'<select name="voice_channel_ids" multiple>{opts}</select>'
                     f'<label>Voice</label><select name="voice_voice">{voices}</select>'
                     f'<p class="note">Azi needs Connect and Speak in those channels. She leaves 5 seconds after '
-                    f'the last person does.</p>')
+                    f'the last person does. When she listens, speech goes to Whisper on Groq to be understood; '
+                    f'nothing is recorded or saved, and she says so in the call chat. Type !voicecheck if '
+                    f'something doesn\'t work.</p>')
         if section == "access":
             grants = g("dash_roles", {})
             rows = []
@@ -651,10 +656,17 @@ class Dashboard(commands.Cog, name="Dashboard"):
             save_settings(guild.id, {"voice_enabled": enabled,
                                      "voice_announce_joins": data.get("voice_announce_joins") == "1",
                                      "voice_announce_leaves": data.get("voice_announce_leaves") == "1",
+                                     "voice_assistant": data.get("voice_assistant") == "1",
                                      "voice_channel_ids": [i for i in ids if isinstance(guild.get_channel(i), discord.VoiceChannel)],
                                      "voice_voice": voice if voice in VOICES else "hannah"})
-            if not enabled and guild.voice_client:
-                asyncio.create_task(guild.voice_client.disconnect(force=False))
+            voice_cog = self.bot.get_cog("Voice")
+            if voice_cog and guild.voice_client:
+                if not enabled:
+                    asyncio.create_task(voice_cog.disconnect(guild))
+                elif data.get("voice_assistant") == "1":
+                    voice_cog.start_session(guild)
+                else:
+                    voice_cog.stop_session(guild)
         elif section == "access":
             save_settings(guild.id, {"dash_roles": {key: roles(f"grant_{key}") for key, *_ in SECTIONS
                                                     if key != "access"}})
