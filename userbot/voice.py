@@ -97,6 +97,12 @@ TTS_MODEL = os.getenv("TTS_MODEL", "canopylabs/orpheus-v1-english")
 TTS_VOICE = os.getenv("TTS_VOICE", "troy")
 EDGE_VOICE_EN = os.getenv("EDGE_VOICE_EN", "en-US-AndrewNeural")
 EDGE_VOICE_CS = os.getenv("EDGE_VOICE_CS", "cs-CZ-AntoninNeural")
+
+
+def voice_for(kind: str) -> str:
+    """The active persona can pick its own voices: '#! voice:', '#! edge_voice_en:', '#! edge_voice_cs:'."""
+    defaults = {"voice": TTS_VOICE, "edge_voice_en": EDGE_VOICE_EN, "edge_voice_cs": EDGE_VOICE_CS}
+    return (ub.persona_setting_raw(kind) if ub else "") or defaults[kind]
 SILENCE_SECS = float(os.getenv("VOICE_SILENCE_SECS", "0.7"))   # pause that ends a sentence
 VOICE_CONTEXT_CHARS = int(os.getenv("VOICE_CONTEXT_CHARS", "2500"))  # less to read = faster answers
 FOLLOWUP_SECS = float(os.getenv("VOICE_FOLLOWUP_SECS", "10"))  # window after it finished talking
@@ -576,7 +582,7 @@ class VoiceSession:
                     "i literally cannot think right now, free tier problems, try again later",
                     "the icon is out of brain cells for today. come back in a bit",
                 ])
-                path = await self._tts_edge(line, EDGE_VOICE_EN)  # no AI needed, free voice
+                path = await self._tts_edge(line, voice_for("edge_voice_en"))  # no AI needed, free voice
                 if path:
                     await self._play(path)
             return
@@ -753,10 +759,10 @@ class VoiceSession:
             path = await self._tts_groq(text)
             if path:
                 return path
-        return await self._tts_edge(text, EDGE_VOICE_CS if czech else EDGE_VOICE_EN)
+        return await self._tts_edge(text, voice_for("edge_voice_cs") if czech else voice_for("edge_voice_en"))
 
     async def _tts_groq(self, text: str) -> str | None:
-        payload = {"model": TTS_MODEL, "input": text, "voice": TTS_VOICE, "response_format": "wav"}
+        payload = {"model": TTS_MODEL, "input": text, "voice": voice_for("voice"), "response_format": "wav"}
         try:
             async with ub.http.post(f"{ub.LLM_BASE_URL}/audio/speech", json=payload,
                                     headers={"Authorization": f"Bearer {ub.LLM_API_KEY}"},
