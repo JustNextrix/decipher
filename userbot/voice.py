@@ -588,6 +588,7 @@ class VoiceSession:
         reply = re.sub(r"<@!?\d+>", "", reply)
         reply = re.sub(r"[^\w\s,.!?'\-áčďéěíňóřšťúůýž]", "", reply, flags=re.I)  # no emoji etc
         reply = " ".join(reply.split())
+        reply = ub.enforce_catchphrase(self.cid, text, reply)
         if not reply or reply.strip(". ") == "":
             if followup:
                 log.info("follow-up wasn't for me, staying quiet")

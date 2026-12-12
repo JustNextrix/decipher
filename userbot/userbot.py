@@ -146,6 +146,48 @@ def persona_flag(name: str, default: str = "on") -> str:
     return default
 
 
+def persona_setting_raw(name: str) -> str:
+    """Like persona_flag, but keeps case and spaces (for things like the catchphrase)."""
+    f = persona_file()
+    if f.exists():
+        for line in f.read_text(encoding="utf-8").splitlines():
+            m = re.match(rf"#!\s*{name}\s*:\s*(.+)$", line, re.I)
+            if m:
+                return m.group(1).strip()
+    return ""
+
+
+# messages that ask it to actually DO something (where a catchphrase like "On it!" fits)
+TASK_RE = re.compile(
+    r"\b(can you|could you|would you|will you|pls|please|remind|fix|make|write|create|build|find|"
+    r"look up|search|check|send|set|schedule|translate|generate|draw|rewrite|summari[sz]e|calculate|"
+    r"udělej|napiš|napis|najdi|připomeň|pripomen|oprav|přelož|preloz|zkontroluj|můžeš|muzes)\b", re.I)
+catchphrase_log: dict[int, deque] = defaultdict(lambda: deque(maxlen=20))  # per chat: True/False per reply
+
+
+def enforce_catchphrase(channel_id: int, request: str, reply: str) -> str:
+    """Keep the persona's catchphrase rare: only for real tasks, at most once every N replies."""
+    phrase = persona_setting_raw("catchphrase")
+    if not phrase:
+        return reply
+    try:
+        every = int(persona_flag("catchphrase_every", "4"))
+    except ValueError:
+        every = 4
+    core = re.escape(phrase.rstrip("!.").strip())
+    pattern = re.compile(rf"^\s*{core}\s*[!.]*\s*", re.I)
+    used = bool(pattern.match(reply))
+    recent = list(catchphrase_log[channel_id])[-(every - 1):] if every > 1 else []
+    allowed = bool(TASK_RE.search(request)) and not any(recent)
+    if used and not allowed:
+        stripped = pattern.sub("", reply, count=1).strip()
+        if stripped:
+            reply = stripped[0].upper() + stripped[1:]
+            used = False
+    catchphrase_log[channel_id].append(used)
+    return reply
+
+
 def see_person(channel_id: int, user, tagged: bool) -> None:
     t = int(time.time())
     db.execute(
@@ -1429,6 +1471,7 @@ async def respond(msgs: list) -> None:
             log.warning("model replied with no visible text (attempt %d): %r", attempt + 1, raw[:200])
             nudge += "\nYour last answer had no visible text. Write an actual chat message this time.\n"
         if reply:
+            reply = enforce_catchphrase(cid, " ".join(m.content for m in msgs), reply)
             thought = time.time() - t0
             await send_human(msg.channel, reply, replying_to=msg.author)
             log.info("replied to %s: %.1fs thinking + %.1fs typing (+%.1fs pause before)",
