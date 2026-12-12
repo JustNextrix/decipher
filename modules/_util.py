@@ -1,8 +1,7 @@
 """Shared helpers for moderation modules: durations, checks, DMs, log channel."""
-import asyncio
 import re
 from datetime import timedelta
-from typing import Dict, List, Optional
+from typing import List, Optional
 
 import discord
 from discord.ext import commands
@@ -10,8 +9,8 @@ from discord.ext import commands
 from modules._db import get_setting, set_setting
 
 NO_REASON = "No reason given"
-# One colour for everything: near-black (pure 0x000000 counts as "no colour" in Discord)
-COLOR = discord.Colour(0x0D0D0F)
+# Azi blue: the one colour on everything the bot sends
+COLOR = discord.Colour(0x3A6FF8)
 
 # ---------- durations ----------
 _DUR_RE = re.compile(r"(\d+)\s*(s|m|h|d|w)", re.I)
@@ -88,33 +87,15 @@ def staff_roles(guild: discord.Guild) -> List[discord.Role]:
 
 
 # ---------- log channel ----------
-_log_locks: Dict[int, asyncio.Lock] = {}
+def get_log_channel_sync(guild: discord.Guild) -> Optional[discord.TextChannel]:
+    cid = get_setting(guild.id, "log_channel_id")
+    ch = guild.get_channel(cid) if cid else None
+    return ch if isinstance(ch, discord.TextChannel) else None
 
 
 async def get_log_channel(guild: discord.Guild) -> Optional[discord.TextChannel]:
-    """The log channel from settings; creates a private #mod-logs if it's missing."""
-    cid = get_setting(guild.id, "log_channel_id")
-    ch = guild.get_channel(cid) if cid else None
-    if isinstance(ch, discord.TextChannel):
-        return ch
-    async with _log_locks.setdefault(guild.id, asyncio.Lock()):
-        cid = get_setting(guild.id, "log_channel_id")
-        ch = guild.get_channel(cid) if cid else None
-        if isinstance(ch, discord.TextChannel):
-            return ch
-        if not guild.me.guild_permissions.manage_channels:
-            return None
-        overwrites = {
-            guild.default_role: discord.PermissionOverwrite(view_channel=False),
-            guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, embed_links=True,
-                                                  attach_files=True, read_message_history=True),
-        }
-        for role in staff_roles(guild):
-            overwrites[role] = discord.PermissionOverwrite(view_channel=True, send_messages=False,
-                                                           read_message_history=True)
-        ch = await guild.create_text_channel("mod-logs", overwrites=overwrites, reason="Decipher: log channel")
-        set_setting(guild.id, "log_channel_id", ch.id)
-        return ch
+    """The log channel picked in the dashboard. Nothing is created automatically."""
+    return get_log_channel_sync(guild)
 
 
 async def send_log(guild: discord.Guild, content: Optional[str] = None, embed: Optional[discord.Embed] = None,

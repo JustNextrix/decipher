@@ -12,7 +12,7 @@ from discord.ext import commands, tasks
 
 from modules._db import create_case, db, get_setting, now, set_setting
 from modules._util import (NO_REASON, Duration, audit, embed, fmt_duration, hierarchy_error, refuse, send_log,
-                           staff_roles, try_dm)
+                           try_dm)
 
 PO = discord.PermissionOverwrite
 MAX_FILES_PER_MESSAGE = 10
@@ -49,33 +49,32 @@ class Jail(commands.Cog, name="Jail"):
         ch = guild.get_channel(cid) if cid else None
         return ch if isinstance(ch, discord.TextChannel) else None
 
-    async def ensure_setup(self, guild: discord.Guild) -> Tuple[discord.Role, discord.TextChannel]:
-        role = self.jail_role(guild)
-        if role is None:
-            role = await guild.create_role(name="Jailed", colour=discord.Colour(0x2B2B2F),
-                                           reason="Decipher: jail role")
-            set_setting(guild.id, "jail_role_id", role.id)
-            # hide every existing channel from jailed people
-            for ch in guild.channels:
-                try:
-                    await ch.set_permissions(role, view_channel=False, reason="Decipher: jail setup")
-                except discord.HTTPException:
-                    pass
-        channel = self.jail_channel(guild)
-        if channel is None:
-            overwrites = {
-                guild.default_role: PO(view_channel=False),
-                role: PO(view_channel=True, send_messages=True, read_message_history=True, attach_files=True,
-                         embed_links=True, add_reactions=True),
-                guild.me: PO(view_channel=True, send_messages=True, read_message_history=True,
-                             manage_messages=True, manage_channels=True, attach_files=True, embed_links=True),
-            }
-            for r in staff_roles(guild):
-                if r != role:
-                    overwrites[r] = PO(view_channel=True, send_messages=True, read_message_history=True)
-            channel = await guild.create_text_channel("jail", overwrites=overwrites, reason="Decipher: jail channel")
-            set_setting(guild.id, "jail_channel_id", channel.id)
-        return role, channel
+    def setup_problem(self, guild: discord.Guild) -> Optional[str]:
+        """Jail needs a role and a channel picked in the dashboard (nothing is created automatically)."""
+        role, channel = self.jail_role(guild), self.jail_channel(guild)
+        if role is None or channel is None:
+            return "Jail isn't set up yet: pick the jail role and jail channel in the dashboard (Jail section)."
+        if role >= guild.me.top_role:
+            return f"The jail role {role.mention} is above my role, so I can't give it out."
+        return None
+
+    async def apply_role(self, guild: discord.Guild) -> int:
+        """Run after the jail role/channel are picked: hides every channel from the role, opens #jail."""
+        role, jail = self.jail_role(guild), self.jail_channel(guild)
+        if role is None or jail is None:
+            return 0
+        changed = 0
+        for ch in guild.channels:
+            want = PO(view_channel=True, send_messages=True, read_message_history=True, attach_files=True,
+                      embed_links=True) if ch.id == jail.id else PO(view_channel=False)
+            if ch.overwrites.get(role) == want:
+                continue
+            try:
+                await ch.set_permissions(role, overwrite=want, reason="Azi: jail setup")
+                changed += 1
+            except discord.HTTPException:
+                pass
+        return changed
 
     @commands.Cog.listener()
     async def on_guild_channel_create(self, channel: discord.abc.GuildChannel):
@@ -84,7 +83,7 @@ class Jail(commands.Cog, name="Jail"):
         if role is None or role in channel.overwrites:
             return
         try:
-            await channel.set_permissions(role, view_channel=False, reason="Decipher: hide from jailed")
+            await channel.set_permissions(role, view_channel=False, reason="Azi: hide from jailed")
         except discord.HTTPException:
             pass
 
@@ -96,7 +95,7 @@ class Jail(commands.Cog, name="Jail"):
         role = self.jail_role(member.guild)
         if row and role:
             try:
-                await member.add_roles(role, reason="Decipher: rejoined while jailed")
+                await member.add_roles(role, reason="Azi: rejoined while jailed")
             except discord.HTTPException:
                 return
             await send_log(member.guild, embed=embed(f"{member.mention} rejoined while jailed and was put back.",
@@ -113,8 +112,9 @@ class Jail(commands.Cog, name="Jail"):
             return await refuse(ctx, err)
         if db.execute("SELECT 1 FROM jailed WHERE guild_id=? AND user_id=?", (ctx.guild.id, member.id)).fetchone():
             return await refuse(ctx, f"**{member}** is already in jail.")
-        async with self.lock(ctx.guild.id):
-            role, channel = await self.ensure_setup(ctx.guild)
+        if problem := self.setup_problem(ctx.guild):
+            return await refuse(ctx, problem)
+        role, channel = self.jail_role(ctx.guild), self.jail_channel(ctx.guild)
         # roles managed by Discord/integrations (boosts, bots) can't be removed, so they stay
         kept = [r for r in member.roles if r.managed and not r.is_default()]
         removed = [r for r in member.roles if not r.managed and not r.is_default() and r != role]
@@ -200,10 +200,10 @@ class Jail(commands.Cog, name="Jail"):
                 return
             await self.post_transcript(guild, channel, messages)
             # wipe by recreating the channel: instant, and works for messages older than 14 days
-            new = await channel.clone(reason="Decipher: jail closed, wiping")
+            new = await channel.clone(reason="Azi: jail closed, wiping")
             await new.edit(position=channel.position)
             set_setting(guild.id, "jail_channel_id", new.id)
-            await channel.delete(reason="Decipher: jail closed, wiping")
+            await channel.delete(reason="Azi: jail closed, wiping")
 
     async def post_transcript(self, guild: discord.Guild, channel: discord.TextChannel,
                               messages: List[discord.Message]):
@@ -269,7 +269,7 @@ class Jail(commands.Cog, name="Jail"):
             guild = self.bot.get_guild(r["guild_id"])
             if guild is None:
                 continue
-            restored = await self.release(guild, r["user_id"], "Decipher: jail time is up")
+            restored = await self.release(guild, r["user_id"], "Azi: jail time is up")
             if restored is None:
                 continue
             num = create_case(guild.id, "unjail", r["user_id"], self.bot.user.id, "Jail time is up")

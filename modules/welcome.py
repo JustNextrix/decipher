@@ -1,71 +1,62 @@
-"""Welcome module: greets new members, points them to the rules and gives them the autorole."""
-import asyncio
-import logging
+"""Welcome module: greets new members, points them to the rules and gives them the autoroles.
+Everything (channel, texts, banner image, autoroles) is set in the dashboard."""
 import pathlib
+import shutil
 from typing import Optional
 
-import aiohttp
 import discord
 from discord.ext import commands
 
-from modules._db import db, get_setting
+from modules._db import db, get_setting, set_setting
+from modules._util import COLOR
 
-log = logging.getLogger("welcome")
+IMAGE_DIR = pathlib.Path(__file__).resolve().parent.parent / "data" / "welcome"
+# values that used to be hardcoded for the first server; moved into its settings once
+OLD_WELCOME_CHANNEL = 1495031768351506554
+OLD_AUTOROLE = 1494306065343320165
+OLD_IMAGE = pathlib.Path(__file__).resolve().parent.parent / "data" / "welcome.png"
+DEFAULT_TITLE = "A new member joined!"
+DEFAULT_TEXT = ("Welcome to the server, {user}! Glad to have you here.\n\n"
+                "You are our **{count}** member! Make sure to check out {rules} before you start chatting.")
 
-DEFAULT_AUTOROLES = [1494306065343320165]
-DEFAULT_CHANNEL_ID = 1495031768351506554
-GREEN = discord.Colour(0x3BA55C)
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
-REPO_IMAGE = ROOT / "assets" / "welcome.png"      # permanent copy in the repo (preferred)
-CACHED_IMAGE = ROOT / "data" / "welcome.png"      # downloaded copy, survives restarts
-# the banner lives as an attachment in #others-important; the bot finds that message itself and
-# downloads the file through Discord (pasted CDN links expire, this doesn't)
-IMAGE_CHANNEL_ID = 1495527690436870238
-IMAGE_ATTACHMENT_ID = 1495536199719194786
-IMAGE_FILENAME = "Cipher_2.png"
-# last resort if the message can't be found (expires 2026-12-09)
-IMAGE_URL = ("https://media.discordapp.net/attachments/1495527690436870238/1495536199719194786/Cipher_2.png"
-             "?ex=6b191edf&is=6b17cd5f&hm=019272fb23ce8fd5c7960aab38f1982cc828b82e8789866695f56585025fa7f9"
-             "&format=png&width=2048&height=796")
+def image_path(guild_id: int) -> Optional[pathlib.Path]:
+    p = IMAGE_DIR / f"{guild_id}.img"
+    return p if p.exists() and p.stat().st_size > 0 else None
 
 
 def welcome_channel(guild: discord.Guild) -> Optional[discord.TextChannel]:
-    ch = guild.get_channel(get_setting(guild.id, "welcome_channel_id", DEFAULT_CHANNEL_ID))
-    return ch if isinstance(ch, discord.TextChannel) else guild.system_channel
+    ch = guild.get_channel(get_setting(guild.id, "welcome_channel_id") or 0)
+    return ch if isinstance(ch, discord.TextChannel) else None
 
 
 def rules_channel(guild: discord.Guild):
     ch = guild.get_channel(get_setting(guild.id, "rules_channel_id") or 0)
-    if isinstance(ch, discord.TextChannel):
-        return ch
-    return guild.rules_channel or discord.utils.find(lambda c: "rules" in c.name, guild.text_channels)
+    return ch if isinstance(ch, discord.TextChannel) else guild.rules_channel
 
 
-def image_path() -> Optional[pathlib.Path]:
-    for p in (REPO_IMAGE, CACHED_IMAGE):
-        if p.exists() and p.stat().st_size > 0:
-            return p
-    return None
+def fill(template: str, member: discord.Member) -> str:
+    rules = rules_channel(member.guild)
+    values = {"user": member.mention, "name": member.display_name, "server": member.guild.name,
+              "count": str(member.guild.member_count), "rules": rules.mention if rules else "#rules"}
+    for key, value in values.items():
+        template = template.replace("{" + key + "}", value)
+    return template
 
 
 def welcome_message(member: discord.Member):
-    """Content, embed and image file for a welcome, same layout as the old Decipher."""
-    guild = member.guild
-    rules = rules_channel(guild)
-    rules_text = rules.mention if rules else "#rules"
+    """Content, embed and optional banner file for a welcome."""
+    g = member.guild
     e = discord.Embed(
-        title="A new member joined!",
-        description=(f"Welcome to the server, {member.mention}! Glad to have you here.\n\n"
-                     f"You are our **{guild.member_count}** member! Make sure to check out {rules_text} "
-                     f"before you start chatting."),
-        color=GREEN,
+        title=fill(get_setting(g.id, "welcome_title") or DEFAULT_TITLE, member)[:256],
+        description=fill(get_setting(g.id, "welcome_text") or DEFAULT_TEXT, member)[:4000],
+        color=COLOR,
         timestamp=discord.utils.utcnow(),
     )
     e.set_thumbnail(url=member.display_avatar.url)
     e.set_footer(text=f"User ID: {member.id}")
     file = None
-    path = image_path()
+    path = image_path(g.id)
     if path:
         file = discord.File(path, filename="welcome.png")
         e.set_image(url="attachment://welcome.png")
@@ -73,50 +64,34 @@ def welcome_message(member: discord.Member):
 
 
 class Welcome(commands.Cog, name="Welcome"):
-    """Greets new members, gives them their role and sends them to the rules."""
+    """Greets new members, gives them their roles and sends them to the rules."""
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
 
-    async def cog_load(self):
-        if image_path() is None:
-            asyncio.create_task(self.fetch_image())
+    @commands.Cog.listener()
+    async def on_ready(self):
+        for guild in self.bot.guilds:
+            self.migrate(guild)
 
-    async def fetch_image(self):
-        """Gets the banner from the original message in #others-important."""
-        await self.bot.wait_until_ready()
-        channel = self.bot.get_channel(IMAGE_CHANNEL_ID)
-        if channel is not None:
-            try:
-                async for msg in channel.history(limit=1000):
-                    for a in msg.attachments:
-                        if a.id == IMAGE_ATTACHMENT_ID or a.filename == IMAGE_FILENAME:
-                            CACHED_IMAGE.parent.mkdir(parents=True, exist_ok=True)
-                            await a.save(CACHED_IMAGE)
-                            log.info("Welcome image saved from #%s", channel.name)
-                            return
-            except discord.HTTPException:
-                log.exception("Couldn't read the welcome image channel")
-        log.warning("Welcome image message not found, trying the old link")
-        await self.download_image()
-
-    async def download_image(self):
-        try:
-            async with aiohttp.ClientSession() as s:
-                async with s.get(IMAGE_URL, timeout=aiohttp.ClientTimeout(total=30)) as r:
-                    if r.status == 200:
-                        CACHED_IMAGE.parent.mkdir(parents=True, exist_ok=True)
-                        CACHED_IMAGE.write_bytes(await r.read())
-                        log.info("Welcome image saved")
-                    else:
-                        log.warning("Welcome image download failed: HTTP %s", r.status)
-        except Exception:
-            log.exception("Welcome image download failed")
+    def migrate(self, guild: discord.Guild):
+        """One-time move of the old hardcoded welcome setup into the server's dashboard settings."""
+        if get_setting(guild.id, "welcome_migrated") or guild.get_channel(OLD_WELCOME_CHANNEL) is None:
+            return
+        if get_setting(guild.id, "welcome_channel_id") is None:
+            set_setting(guild.id, "welcome_channel_id", OLD_WELCOME_CHANNEL)
+        if get_setting(guild.id, "autorole_ids") is None and guild.get_role(OLD_AUTOROLE):
+            set_setting(guild.id, "autorole_ids", [OLD_AUTOROLE])
+        if OLD_IMAGE.exists() and image_path(guild.id) is None:
+            IMAGE_DIR.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(OLD_IMAGE, IMAGE_DIR / f"{guild.id}.img")
+        set_setting(guild.id, "welcome_migrated", True)
 
     @commands.Cog.listener()
     async def on_member_join(self, member: discord.Member):
         if member.bot:
             return
+        self.migrate(member.guild)
         await self.give_autoroles(member)
         if not get_setting(member.guild.id, "welcome_enabled", True):
             return
@@ -136,11 +111,11 @@ class Welcome(commands.Cog, name="Welcome"):
         # someone who left while jailed and came back stays jailed, no roles for them
         if db.execute("SELECT 1 FROM jailed WHERE guild_id=? AND user_id=?", (guild.id, member.id)).fetchone():
             return
-        ids = get_setting(guild.id, "autorole_ids", DEFAULT_AUTOROLES)
+        ids = get_setting(guild.id, "autorole_ids", [])
         roles = [r for r in (guild.get_role(i) for i in ids) if r and r < guild.me.top_role and not r.managed]
         if roles:
             try:
-                await member.add_roles(*roles, reason="Decipher: autorole")
+                await member.add_roles(*roles, reason="Azi: autorole")
             except discord.HTTPException:
                 pass
 
@@ -148,12 +123,11 @@ class Welcome(commands.Cog, name="Welcome"):
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
     async def weltest(self, ctx: commands.Context):
+        self.migrate(ctx.guild)
         content, e, file = welcome_message(ctx.author)
         where = welcome_channel(ctx.guild)
-        note = f"-# preview · real ones go to {where.mention}" if where else "-# preview · no welcome channel found"
-        if file is None:
-            note += " · welcome image missing, fetching it now"
-            asyncio.create_task(self.fetch_image())
+        note = (f"-# preview · real ones go to {where.mention}" if where
+                else "-# preview · no welcome channel set yet (dashboard → Welcome)")
         kwargs = {"file": file} if file else {}
         await ctx.send(content=note, embed=e, **kwargs, allowed_mentions=discord.AllowedMentions.none())
 
