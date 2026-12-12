@@ -25,7 +25,7 @@ from aiohttp import web
 from discord.ext import commands, tasks
 
 from modules._db import bump_stat, db, get_setting, module_enabled, now, save_transcript
-from modules._dash_style import CSS
+from modules._dash_style import ACCENT, CSS, NEUTRAL
 from modules._util import embed, fmt_duration
 
 log = logging.getLogger("dashboard")
@@ -37,6 +37,7 @@ PORT = int(os.getenv("DASHBOARD_PORT", "8080"))
 API = "https://discord.com/api/v10"
 SESSION_DAYS = 7
 ALWAYS_ON = {"Utility", "Dashboard"}  # can't be switched off
+BRAND = {"avatar": None}  # Azi's own avatar, filled in once the bot is ready
 
 db.executescript(
     """
@@ -54,6 +55,8 @@ SECTIONS = [
     ("welcome", "Welcome", "manage_roles", "Welcome message and autorole"),
     ("jail", "Jail", "moderate_members", "Jail role and channel"),
     ("tickets", "Tickets", "moderate_members", "Ticket category, panel and logs"),
+    ("agent", "Agent", "manage_guild", "Talking to Azi and letting her manage the server"),
+    ("voice", "Voice", "manage_guild", "Azi joins calls and says who joined"),
     ("cases", "Cases", "moderate_members", "Every moderation action"),
     ("warnings", "Warnings", "moderate_members", "All warnings"),
     ("transcripts", "Transcripts", "moderate_members", "Jail and ticket conversations"),
@@ -117,29 +120,36 @@ def when(ts: Optional[int]) -> str:
     return f'<span data-ts="{int(ts)}">{fallback}</span>'
 
 
+def avatar_tag(cls: str) -> str:
+    url = BRAND["avatar"]
+    return f'<img class="{cls}" src="{esc(url)}" alt="">' if url else f'<div class="{cls} av"></div>'
+
+
 def layout(title: str, body: str, user=None, guild: Optional[discord.Guild] = None, sections=(), active="") -> str:
     side = ""
     if guild is not None:
         icon = (f'<img src="{esc(guild.icon.url)}" alt="">' if guild.icon
                 else f'<div class="gicon">{esc(guild.name[:1])}</div>')
         links = "".join(
-            f'<a class="{"on" if key == active else ""}" href="/g/{guild.id}/{key}">{esc(SECTION[key][1])}</a>'
+            f'<a class="nav{" on" if key == active else ""}" href="/g/{guild.id}/{key}">{esc(SECTION[key][1])}</a>'
             for key in sections)
-        side = (f'<nav class="side"><div class="brand"><a href="/" style="text-decoration:none"><span>azi</span></a></div>'
-                f'<div class="guild">{icon}<div><b>{esc(guild.name)}</b><br><small class="note">{guild.member_count} members</small></div></div>'
-                f'<a class="{"on" if active == "home" else ""}" href="/g/{guild.id}">Overview</a>'
-                f'<div class="lbl">Sections</div>{links}<div class="lbl">You</div>'
-                f'<a href="/">Servers</a><a href="/logout">Log out ({esc(user["name"]) if user else ""})</a></nav>')
+        side = (f'<nav class="side"><a class="brand" href="/">{avatar_tag("")}azi</a>'
+                f'<div class="state"><span class="live"></span>online</div>'
+                f'<div class="guild">{icon}<div><b>{esc(guild.name)}</b><small class="note">{guild.member_count:,} members</small></div></div>'
+                f'<a class="nav{" on" if active == "home" else ""}" href="/g/{guild.id}">Overview</a>'
+                f'<div class="lbl">Sections</div>{links}'
+                f'<div class="foot"><a class="nav" href="/">Servers</a><a class="nav" href="/logout">Log out'
+                f'{" " + esc(user["name"]) if user else ""}</a></div></nav>')
     return (f'<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" '
             f'content="width=device-width,initial-scale=1"><title>{esc(title)} · azi</title>'
             f'<style>{CSS}</style></head><body><div class="wrap">{side}<main>{body}</main></div>{LOCAL_TIME_JS}</body></html>')
 
 
-def bar_chart(days: List[str], series: List[tuple], height: int = 170) -> str:
+def bar_chart(days: List[str], series: List[tuple], height: int = 170, w: int = 760) -> str:
     """Grouped bar chart as inline SVG. series = [(label, color, [values])]."""
     n, k = len(days), max(1, len(series))
     top = max([1] + [v for _, _, vals in series for v in vals])
-    w, pad = 760, 30
+    pad = 30
     slot = (w - pad) / max(1, n)
     bw = max(2.0, slot * 0.75 / k)
     bars = []
@@ -149,11 +159,11 @@ def bar_chart(days: List[str], series: List[tuple], height: int = 170) -> str:
             x = pad + i * slot + si * bw + slot * 0.125
             bars.append(f'<rect x="{x:.1f}" y="{height - h:.1f}" width="{bw:.1f}" height="{h:.1f}" rx="2" '
                         f'fill="{color}"><title>{esc(days[i])}: {v}</title></rect>')
-    grid = "".join(f'<line x1="{pad}" x2="{w}" y1="{y:.0f}" y2="{y:.0f}" stroke="rgba(255,255,255,.06)"/>'
-                   f'<text x="0" y="{y + 4:.0f}" fill="#5c5c66" font-size="10">{val}</text>'
+    grid = "".join(f'<line x1="{pad}" x2="{w}" y1="{y:.0f}" y2="{y:.0f}" stroke="rgba(220,228,255,.06)"/>'
+                   f'<text x="0" y="{y + 4:.0f}" fill="#767c89" font-size="10" font-family="ui-monospace,monospace">{val}</text>'
                    for y, val in ((height, 0), (height - (height - 24) / 2, round(top / 2)), (24, top)))
-    labels = "".join(f'<text x="{pad + i * slot + slot / 2:.1f}" y="{height + 14}" fill="#5c5c66" font-size="10" '
-                     f'text-anchor="middle">{esc(days[i][5:])}</text>' for i in range(0, n, max(1, n // 8)))
+    labels = "".join(f'<text x="{pad + i * slot + slot / 2:.1f}" y="{height + 14}" fill="#767c89" font-size="10" font-family="ui-monospace,monospace" '
+                     f'text-anchor="middle">{esc(days[i][5:])}</text>' for i in range(0, n, max(1, n // (8 if w > 500 else 4))))
     legend = "".join(f'<span><i style="background:{c}"></i>{esc(lbl)}</span>' for lbl, c, _ in series)
     return (f'<div class="legend">{legend}</div><svg viewBox="0 0 {w} {height + 20}" width="100%" '
             f'role="img">{grid}{"".join(bars)}{labels}</svg>')
@@ -211,6 +221,7 @@ class Dashboard(commands.Cog, name="Dashboard"):
 
     @commands.Cog.listener()
     async def on_ready(self):
+        BRAND["avatar"] = self.bot.user.display_avatar.replace(size=256).url
         self.gate_listeners()
 
     def gate_listeners(self):
@@ -341,22 +352,23 @@ class Dashboard(commands.Cog, name="Dashboard"):
         if sess is None:
             setup_note = "" if (DASH_URL and CLIENT_SECRET) else (
                 '<p class="note">Login isn\'t configured yet: run the dashboard setup script on the server.</p>')
-            return web.Response(content_type="text/html", text=layout("Login", (
-                f'<div class="center"><div class="hero"><h1><span class="mark">azi</span></h1><p>Settings, cases, transcripts and stats '
-                f'for your server.</p><a class="btn" href="/login">Log in with Discord</a>{setup_note}</div></div>')))
-        tiles = []
+            return web.Response(content_type="text/html", text=layout("Log in", (
+                f'<div class="center"><div class="hero">{avatar_tag("portrait")}<div><h1>azi</h1>'
+                f'<p>Keeps watch over your server. Cases, tickets, jail, settings and stats in one place</p>'
+                f'<a class="btn" href="/login">Log in with Discord</a>{setup_note}</div></div></div>')))
+        rows = []
         for g in sorted(self.bot.guilds, key=lambda g: g.name.lower()):
             m = g.get_member(sess["user_id"])
             secs = self.allowed_sections(m)
             if not secs:
                 continue
-            icon = (f'<img src="{esc(g.icon.url)}" style="width:40px;height:40px;border-radius:11px" alt="">' if g.icon
-                    else f'<div class="gicon" style="width:40px;height:40px">{esc(g.name[:1])}</div>')
-            tiles.append(f'<a class="tile" href="/g/{g.id}"><div style="display:flex;gap:12px;align-items:center">'
-                         f'{icon}<div><b>{esc(g.name)}</b><small>{len(secs)} section(s) for you</small></div></div></a>')
-        body = (f'<h1>Hi, {esc(sess["name"])}</h1><p class="sub">Pick a server.</p>'
-                f'<div class="grid">{"".join(tiles) or "<p class=note>No servers where you have dashboard access.</p>"}</div>'
-                f'<p style="margin-top:30px"><a class="btn ghost" href="/logout">Log out</a></p>')
+            icon = (f'<img src="{esc(g.icon.url)}" alt="">' if g.icon
+                    else f'<div class="gicon">{esc(g.name[:1])}</div>')
+            rows.append(f'<a href="/g/{g.id}">{icon}<b>{esc(g.name)}</b><small>{g.member_count:,} members · '
+                        f'{len(secs)} section{"" if len(secs) == 1 else "s"} for you</small></a>')
+        body = (f'<h1>Servers</h1><p class="sub">Signed in as {esc(sess["name"])}</p>'
+                f'{"<div class=list>" + "".join(rows) + "</div>" if rows else "<p class=note>No servers where you have dashboard access</p>"}'
+                f'<p style="margin-top:32px"><a class="btn ghost" href="/logout">Log out</a></p>')
         return web.Response(text=layout("Servers", body), content_type="text/html")
 
     async def login(self, request: web.Request):
@@ -421,14 +433,15 @@ class Dashboard(commands.Cog, name="Dashboard"):
             fb = db.execute("SELECT COUNT(*) FROM tickets WHERE guild_id=? AND status='open'", (gid,)).fetchone()[0]
         except Exception:
             fb = 0
-        stats = (f'<div class="grid" style="margin-bottom:22px">'
-                 f'<div class="card"><div class="num">{guild.member_count}</div><small class="note">members</small></div>'
-                 f'<div class="card"><div class="num">{cases}</div><small class="note">cases</small></div>'
-                 f'<div class="card"><div class="num">{jailed}</div><small class="note">in jail</small></div>'
-                 f'<div class="card"><div class="num">{fb}</div><small class="note">open tickets</small></div></div>')
-        tiles = "".join(f'<a class="tile" href="/g/{gid}/{key}"><b>{esc(label)}</b><small>{esc(desc)}</small></a>'
-                        for key, label, _, desc in SECTIONS if key in secs)
-        body = f'<h1>{esc(guild.name)}</h1><p class="sub">Overview</p>{stats}<div class="grid">{tiles}</div>'
+        open_tickets, live = fb, '<span class="live"></span>'
+        stats = (f'<div class="stats">'
+                 f'<div class="stat"><div class="num">{guild.member_count:,}</div><small>Members</small></div>'
+                 f'<div class="stat"><div class="num">{cases:,}</div><small>Cases</small></div>'
+                 f'<div class="stat"><div class="num">{live if jailed else ""}{jailed}</div><small>In jail</small></div>'
+                 f'<div class="stat"><div class="num">{live if open_tickets else ""}{open_tickets}</div><small>Open tickets</small></div></div>')
+        rows = "".join(f'<a href="/g/{gid}/{key}"><b>{esc(label)}</b><small>{esc(desc)}</small></a>'
+                       for key, label, _, desc in SECTIONS if key in secs)
+        body = f'<h1>{esc(guild.name)}</h1><p class="sub">Overview</p>{stats}<h2>Sections</h2><div class="list">{rows}</div>'
         return self.page("Overview", body, sess, guild, member, "home")
 
     # ---------- settings ----------
@@ -503,6 +516,41 @@ class Dashboard(commands.Cog, name="Dashboard"):
                     f'<div><label>Media log</label><select name="feedback_media_channel_id">'
                     f'{self.channel_options(guild, g("feedback_media_channel_id"), none_label="(not set)")}</select></div></div>'
                     f'<label class="check"><input type="checkbox" name="post_panel" value="1"> Post or refresh the panel when saving</label>')
+        if section == "agent":
+            from modules import _ai
+            on = " checked" if g("agent_enabled", False) else ""
+            chans = set(g("agent_channel_ids", []) or [])
+            opts = "".join(f'<option value="{c.id}"{" selected" if c.id in chans else ""}>#{esc(c.name)}</option>'
+                           for c in guild.text_channels)
+            key = ('<p class="note"><span class="live"></span>Connected to the AI key from the userbot.</p>' if _ai.API_KEY else
+                   '<p class="note">No AI key on the server yet. Put AI_API_KEY in Azi\'s .env, or set up the userbot.</p>')
+            return (f'{key}<label class="check"><input type="checkbox" name="agent_enabled" value="1"{on}> '
+                    f'Answer when someone writes "azi, ...", mentions her or replies to her</label>'
+                    f'<label>Only in these channels <small>· none selected means everywhere</small></label>'
+                    f'<select name="agent_channel_ids" multiple>{opts}</select>'
+                    f'<p class="note">She can create, edit and lock channels, manage roles, time people out and post '
+                    f'messages, but only what the person asking is allowed to do. Deleting always needs their button '
+                    f'press. Everything she does goes to the log channel.</p>')
+        if section == "voice":
+            from modules.voice import VOICES
+            on = " checked" if g("voice_enabled", False) else ""
+            joins = " checked" if g("voice_announce_joins", True) else ""
+            leaves = " checked" if g("voice_announce_leaves", False) else ""
+            chans = set(g("voice_channel_ids", []) or [])
+            opts = "".join(f'<option value="{c.id}"{" selected" if c.id in chans else ""}>{esc(c.name)}</option>'
+                           for c in guild.voice_channels)
+            current = g("voice_voice", "hannah")
+            voices = "".join(f'<option value="{v}"{" selected" if v == current else ""}>{v.title()}'
+                             f'{" (sleek)" if v == "hannah" else ""}</option>' for v in VOICES)
+            return (f'<label class="check"><input type="checkbox" name="voice_enabled" value="1"{on}> '
+                    f'Join voice channels when people are in them</label>'
+                    f'<label class="check"><input type="checkbox" name="voice_announce_joins" value="1"{joins}> Say who joined</label>'
+                    f'<label class="check"><input type="checkbox" name="voice_announce_leaves" value="1"{leaves}> Say who left</label>'
+                    f'<label>Voice channels <small>· none selected means all of them</small></label>'
+                    f'<select name="voice_channel_ids" multiple>{opts}</select>'
+                    f'<label>Voice</label><select name="voice_voice">{voices}</select>'
+                    f'<p class="note">Azi needs Connect and Speak in those channels. She leaves 5 seconds after '
+                    f'the last person does.</p>')
         if section == "access":
             grants = g("dash_roles", {})
             rows = []
@@ -521,10 +569,10 @@ class Dashboard(commands.Cog, name="Dashboard"):
             raise web.HTTPNotFound()
         sess, guild, member = self.context(request, section)
         _, label, _, desc = SECTION[section]
-        note = f'<div class="card flash">{esc(flash)}</div>' if flash else ""
+        note = f'<div class="card flash"><span class="live"></span>{esc(flash.rstrip("."))}</div>' if flash else ""
         body = (f'<h1>{esc(label)}</h1><p class="sub">{esc(desc)}</p>{note}<form method="post" class="card" enctype="multipart/form-data">'
                 f'{self.csrf_input(sess)}{self.settings_form(section, guild, sess)}'
-                f'<div style="margin-top:18px"><button>Save</button></div></form>')
+                f'<div style="margin-top:24px"><button>Save</button></div></form>')
         return self.page(label, body, sess, guild, member, section)
 
     async def settings_save(self, request: web.Request):
@@ -591,6 +639,22 @@ class Dashboard(commands.Cog, name="Dashboard"):
             tickets = self.bot.get_cog("Tickets")
             if data.get("post_panel") == "1" and tickets:
                 flash = "Saved. " + await tickets.post_panel(guild)
+        elif section == "agent":
+            ids = [int(v) for v in data.getall("agent_channel_ids", []) if v.isdigit()]
+            save_settings(guild.id, {"agent_enabled": data.get("agent_enabled") == "1",
+                                     "agent_channel_ids": [i for i in ids if isinstance(guild.get_channel(i), discord.TextChannel)]})
+        elif section == "voice":
+            from modules.voice import VOICES
+            ids = [int(v) for v in data.getall("voice_channel_ids", []) if v.isdigit()]
+            voice = data.get("voice_voice", "hannah")
+            enabled = data.get("voice_enabled") == "1"
+            save_settings(guild.id, {"voice_enabled": enabled,
+                                     "voice_announce_joins": data.get("voice_announce_joins") == "1",
+                                     "voice_announce_leaves": data.get("voice_announce_leaves") == "1",
+                                     "voice_channel_ids": [i for i in ids if isinstance(guild.get_channel(i), discord.VoiceChannel)],
+                                     "voice_voice": voice if voice in VOICES else "hannah"})
+            if not enabled and guild.voice_client:
+                asyncio.create_task(guild.voice_client.disconnect(force=False))
         elif section == "access":
             save_settings(guild.id, {"dash_roles": {key: roles(f"grant_{key}") for key, *_ in SECTIONS
                                                     if key != "access"}})
@@ -642,11 +706,11 @@ class Dashboard(commands.Cog, name="Dashboard"):
             nav += f'<a class="btn ghost" href="{esc(base)}&page={page - 1}">Newer</a> '
         if len(rows) > 50:
             nav += f'<a class="btn ghost" href="{esc(base)}&page={page + 1}">Older</a>'
-        body = (f'<h1>Cases</h1><p class="sub">Every moderation action. Search by name, ID, case number or reason.</p>'
+        body = (f'<h1>Cases</h1><p class="sub">Every moderation action. Search by name, ID, case number or reason</p>'
                 f'<form class="card row" method="get"><input type="text" name="q" placeholder="Search" value="{esc(q)}">'
                 f'<select name="action">{opts}</select><button style="flex:0">Search</button></form>'
                 f'<div class="card" style="overflow:auto"><table><tr><th>Case</th><th>Action</th><th>User</th><th>Moderator</th>'
-                f'<th>Reason</th><th>When</th></tr>{"".join(trs) or "<tr><td colspan=6 class=note>No cases.</td></tr>"}'
+                f'<th>Reason</th><th>When</th></tr>{"".join(trs) or "<tr><td colspan=6 class=note>No cases yet</td></tr>"}'
                 f'</table></div>{nav}')
         return self.page("Cases", body, sess, guild, member, "cases")
 
@@ -685,11 +749,11 @@ class Dashboard(commands.Cog, name="Dashboard"):
             f'<td>{self.user_label(r["mod_id"])}</td><td>{when(r["created_at"])}</td><td>'
             f'<form method="post" action="/g/{guild.id}/warnings/{r["id"]}/delete" onsubmit="return confirm(\'Delete?\')">'
             f'{self.csrf_input(sess)}<button class="danger small">Delete</button></form></td></tr>' for r in rows)
-        body = (f'<h1>Warnings</h1><p class="sub">Newest first.</p><form class="card row" method="get">'
+        body = (f'<h1>Warnings</h1><p class="sub">Newest first</p><form class="card row" method="get">'
                 f'<input type="text" name="q" placeholder="User ID, name or reason" value="{esc(q)}">'
                 f'<button style="flex:0">Search</button></form><div class="card" style="overflow:auto"><table>'
                 f'<tr><th>ID</th><th>User</th><th>Reason</th><th>By</th><th>When</th><th></th></tr>'
-                f'{trs or "<tr><td colspan=6 class=note>No warnings.</td></tr>"}</table></div>')
+                f'{trs or "<tr><td colspan=6 class=note>No warnings</td></tr>"}</table></div>')
         return self.page("Warnings", body, sess, guild, member, "warnings")
 
     async def warning_delete(self, request: web.Request):
@@ -709,13 +773,13 @@ class Dashboard(commands.Cog, name="Dashboard"):
         else:
             rows = db.execute("SELECT id, kind, title, created_at FROM transcripts WHERE guild_id=? "
                               "ORDER BY id DESC LIMIT 200", (guild.id,)).fetchall()
-        tabs = " ".join(f'<a class="btn {"" if kind == k else "ghost"}" href="?kind={k}">{label}</a>'
+        tabs = "".join(f'<a class="{"on" if kind == k else ""}" href="?kind={k}">{label}</a>'
                         for k, label in (("", "All"), ("jail", "Jail"), ("ticket", "Tickets"), ("feedback", "Old feedback")))
         trs = "".join(f'<tr><td><span class="pill">{esc(r["kind"])}</span></td><td><a href="/g/{guild.id}/transcripts/'
                       f'{r["id"]}">{esc(r["title"])}</a></td><td>{when(r["created_at"])}</td></tr>' for r in rows)
         body = (f'<h1>Transcripts</h1><p class="sub">Closed jail and ticket conversations. Media is in the log '
-                f'channels, linked from each transcript.</p><p>{tabs}</p><div class="card"><table><tr><th>Type</th>'
-                f'<th>Title</th><th>Closed</th></tr>{trs or "<tr><td colspan=3 class=note>Nothing yet.</td></tr>"}</table></div>')
+                f'channels, linked from each transcript</p><div class="tabs">{tabs}</div><div class="card"><table><tr><th>Type</th>'
+                f'<th>Title</th><th>Closed</th></tr>{trs or "<tr><td colspan=3 class=note>Nothing yet</td></tr>"}</table></div>')
         return self.page("Transcripts", body, sess, guild, member, "transcripts")
 
     async def transcript(self, request: web.Request):
@@ -757,22 +821,23 @@ class Dashboard(commands.Cog, name="Dashboard"):
         top_mods = db.execute("SELECT mod_id, COUNT(*) c FROM cases WHERE guild_id=? AND created_at>=? GROUP BY mod_id "
                               "ORDER BY c DESC LIMIT 5", (guild.id, start)).fetchall()
         joins, leaves, msgs = col("joins"), col("leaves"), col("messages")
-        totals = (f'<div class="grid" style="margin-bottom:8px">'
-                  f'<div class="card"><div class="num">{sum(joins)}</div><small class="note">joins</small></div>'
-                  f'<div class="card"><div class="num">{sum(leaves)}</div><small class="note">leaves</small></div>'
-                  f'<div class="card"><div class="num">{sum(msgs):,}</div><small class="note">messages</small></div>'
-                  f'<div class="card"><div class="num">{sum(mod)}</div><small class="note">mod actions</small></div></div>')
-        breakdown = "".join(f'<tr><td>{esc(ACTION_NAMES.get(a["action"], a["action"]))}</td><td>{a["c"]}</td></tr>'
-                            for a in actions) or "<tr><td class=note>None</td></tr>"
-        mods = "".join(f'<tr><td>{self.user_label(m["mod_id"])}</td><td>{m["c"]}</td></tr>'
-                       for m in top_mods) or "<tr><td class=note>None</td></tr>"
-        body = (f'<h1>Stats</h1><p class="sub">Last 30 days (UTC). Joins, leaves and messages are counted from '
-                f'when the dashboard was installed.</p>{totals}'
-                f'<h2>Members</h2><div class="card">{bar_chart(days, [("joins", "#47e6a0", joins), ("leaves", "#ff5f6d", leaves)])}</div>'
-                f'<h2>Messages</h2><div class="card">{bar_chart(days, [("messages", "#3fb5ff", msgs)])}</div>'
-                f'<h2>Moderation & tickets</h2><div class="card">'
-                f'{bar_chart(days, [("mod actions", "#a66bff", mod), ("tickets opened", "#ffc371", fb)])}</div>'
-                f'<div class="row"><div class="card"><b>Actions</b><table>{breakdown}</table></div>'
+        totals = (f'<div class="stats">'
+                  f'<div class="stat"><div class="num">{sum(joins):,}</div><small>Joins</small></div>'
+                  f'<div class="stat"><div class="num">{sum(leaves):,}</div><small>Leaves</small></div>'
+                  f'<div class="stat"><div class="num">{sum(msgs):,}</div><small>Messages</small></div>'
+                  f'<div class="stat"><div class="num">{sum(mod):,}</div><small>Mod actions</small></div></div>')
+        breakdown = "".join(f'<tr><td>{esc(ACTION_NAMES.get(a["action"], a["action"]))}</td><td style="text-align:right">{a["c"]}</td></tr>'
+                            for a in actions) or "<tr><td class=note>None yet</td></tr>"
+        mods = "".join(f'<tr><td>{self.user_label(m["mod_id"])}</td><td style="text-align:right">{m["c"]}</td></tr>'
+                       for m in top_mods) or "<tr><td class=note>None yet</td></tr>"
+        body = (f'<h1>Stats</h1><p class="sub">Last 30 days, UTC. Joins, leaves and messages count from '
+                f'when the dashboard was installed</p>{totals}'
+                f'<div class="card chart-main"><b>Messages</b>{bar_chart(days, [("messages", ACCENT, msgs)], 200)}</div>'
+                f'<div class="row" style="align-items:stretch"><div class="card"><b>Members</b>'
+                f'{bar_chart(days, [("joins", ACCENT, joins), ("leaves", NEUTRAL, leaves)], 160, 400)}</div>'
+                f'<div class="card"><b>Moderation and tickets</b>'
+                f'{bar_chart(days, [("mod actions", ACCENT, mod), ("tickets opened", NEUTRAL, fb)], 160, 400)}</div></div>'
+                f'<div class="row" style="align-items:stretch"><div class="card"><b>Actions</b><table>{breakdown}</table></div>'
                 f'<div class="card"><b>Most active moderators</b><table>{mods}</table></div></div>')
         return self.page("Stats", body, sess, guild, member, "stats")
 
@@ -792,7 +857,7 @@ class Dashboard(commands.Cog, name="Dashboard"):
         rss = next((int(l.split()[1]) * 1024 for l in _read("/proc/self/status").splitlines()
                     if l.startswith("VmRSS")), 0)
         rows = [
-            ("Status", '<span class="ok">online</span>'), ("Version", esc(version)),
+            ("Status", '<span class="live"></span>online'), ("Version", esc(version)),
             ("Bot uptime", fmt_duration(int(time.time() - self.started))),
             ("Latency", f"{round(self.bot.latency * 1000)} ms"), ("Servers", str(len(self.bot.guilds))),
             ("OS", esc(osr.get("PRETTY_NAME", platform.system()).strip('"'))),
@@ -809,7 +874,7 @@ class Dashboard(commands.Cog, name="Dashboard"):
                        f'onsubmit="return confirm(\'Restart the bot? It is back in about 10 seconds.\')">'
                        f'{self.csrf_input(sess)}<b>Restart</b><p class="note">Takes the bot offline for ~10 seconds.</p>'
                        f'<button class="danger">Restart bot</button></form>')
-        body = (f'<h1>Bot</h1><p class="sub">Updates from GitHub install themselves every 2 minutes.</p>'
+        body = (f'<h1>Bot</h1><p class="sub">Updates from GitHub install themselves every 2 minutes</p>'
                 f'<div class="card"><table>{table}</table></div>{restart}')
         return self.page("Bot", body, sess, guild, member, "status")
 
