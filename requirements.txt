@@ -1,2 +1,4 @@
-discord.py>=2.3
+discord.py[voice]>=2.7
 python-dotenv>=1.0
+aiohttp>=3.9
+edge-tts>=6.1
