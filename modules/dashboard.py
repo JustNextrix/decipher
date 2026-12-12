@@ -25,6 +25,7 @@ from aiohttp import web
 from discord.ext import commands, tasks
 
 from modules._db import bump_stat, db, get_setting, module_enabled, now, save_transcript
+from modules._dash_style import CSS
 from modules._util import embed, fmt_duration
 
 log = logging.getLogger("dashboard")
@@ -52,10 +53,10 @@ SECTIONS = [
     ("logging", "Logging", "manage_guild", "Where logs go"),
     ("welcome", "Welcome", "manage_roles", "Welcome message and autorole"),
     ("jail", "Jail", "moderate_members", "Jail role and channel"),
-    ("feedback", "Feedback", "moderate_members", "Feedback category and log channels"),
+    ("tickets", "Tickets", "moderate_members", "Ticket category, panel and logs"),
     ("cases", "Cases", "moderate_members", "Every moderation action"),
     ("warnings", "Warnings", "moderate_members", "All warnings"),
-    ("transcripts", "Transcripts", "moderate_members", "Jail and feedback conversations"),
+    ("transcripts", "Transcripts", "moderate_members", "Jail and ticket conversations"),
     ("stats", "Stats", "view_audit_log", "Activity over the last 30 days"),
     ("status", "Bot", "manage_guild", "Uptime, version, machine"),
     ("access", "Access", "administrator", "Which roles can open which section"),
@@ -102,56 +103,6 @@ def perm_label(perm: str) -> str:
 
 # ======================================================================= HTML
 
-CSS = """
-:root{--bg:#070708;--panel:rgba(255,255,255,.035);--line:rgba(255,255,255,.08);--text:#e9e9ee;--dim:#8d8d99;
---prism:linear-gradient(90deg,#ff5f6d,#ffc371,#47e6a0,#3fb5ff,#a66bff)}
-*{box-sizing:border-box}html,body{margin:0;background:var(--bg);color:var(--text);
-font:14px/1.5 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
-body{background:radial-gradient(900px 500px at 85% -10%,rgba(120,90,255,.08),transparent),
-radial-gradient(700px 400px at -10% 110%,rgba(60,200,255,.06),transparent),var(--bg);min-height:100vh}
-body:before{content:"";position:fixed;top:0;left:0;right:0;height:2px;background:var(--prism);opacity:.8;z-index:9}
-a{color:inherit}code,pre,.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
-.wrap{display:flex;min-height:100vh}
-nav.side{width:230px;flex-shrink:0;border-right:1px solid var(--line);padding:22px 14px;position:sticky;top:0;height:100vh;overflow:auto}
-.brand{font-weight:700;letter-spacing:.5px;font-size:17px;padding:0 10px 4px}.brand span{background:var(--prism);
--webkit-background-clip:text;background-clip:text;color:transparent}
-.guild{display:flex;gap:10px;align-items:center;padding:14px 10px;margin:10px 0;border:1px solid var(--line);border-radius:12px;background:var(--panel)}
-.guild img,.gicon{width:32px;height:32px;border-radius:9px;background:#15151a;flex-shrink:0;display:grid;place-items:center;font-weight:700}
-nav.side a{display:block;padding:7px 10px;border-radius:8px;text-decoration:none;color:var(--dim)}
-nav.side a:hover{color:var(--text);background:var(--panel)}nav.side a.on{color:var(--text);background:rgba(255,255,255,.06)}
-nav.side .lbl{font-size:11px;text-transform:uppercase;letter-spacing:1px;color:#5c5c66;padding:14px 10px 4px}
-main{flex:1;padding:34px 40px;max-width:1100px}
-h1{font-size:24px;margin:0 0 4px;font-weight:650}h2{font-size:16px;margin:28px 0 10px}
-.sub{color:var(--dim);margin:0 0 24px}
-.card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:18px 20px;margin-bottom:14px;
-backdrop-filter:blur(8px)}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:12px}
-.tile{display:block;text-decoration:none;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:16px 18px;transition:.15s}
-.tile:hover{border-color:rgba(255,255,255,.22);transform:translateY(-1px)}.tile b{display:block;margin-bottom:2px}
-.tile small{color:var(--dim)}.num{font-size:26px;font-weight:650}
-label{display:block;font-weight:600;margin:14px 0 6px}label small{font-weight:400;color:var(--dim)}
-input[type=text],select,textarea{width:100%;background:#0e0e12;color:var(--text);border:1px solid var(--line);
-border-radius:9px;padding:9px 11px;font:inherit}select[multiple]{min-height:130px}
-input:focus,select:focus,textarea:focus{outline:none;border-color:rgba(255,255,255,.3)}
-.check{display:flex;gap:9px;align-items:center;font-weight:400;margin:8px 0}.check input{width:16px;height:16px}
-button,.btn{display:inline-block;background:#f0f0f3;color:#0b0b0d;border:0;border-radius:9px;padding:9px 16px;
-font:inherit;font-weight:600;cursor:pointer;text-decoration:none}
-button.ghost,.btn.ghost{background:transparent;color:var(--text);border:1px solid var(--line)}
-button.danger{background:transparent;color:#ff7a85;border:1px solid rgba(255,90,100,.35)}
-button.small{padding:4px 10px;font-size:12px}
-table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:9px 10px;border-bottom:1px solid var(--line);vertical-align:top}
-th{color:var(--dim);font-weight:500;font-size:12px;text-transform:uppercase;letter-spacing:.6px}
-.pill{display:inline-block;padding:1px 8px;border-radius:99px;border:1px solid var(--line);font-size:12px}
-.ok{color:#7ee0a8}.note{color:var(--dim);font-size:13px}.flash{border-color:rgba(126,224,168,.35)}
-.err{border-color:rgba(255,90,100,.35)}pre.tx{white-space:pre-wrap;word-break:break-word;font-size:12.5px;max-height:70vh;overflow:auto}
-.row{display:flex;gap:10px;flex-wrap:wrap;align-items:end}.row>*{flex:1;min-width:160px}
-.legend span{margin-right:14px;color:var(--dim)}.legend i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:5px}
-.center{min-height:100vh;display:grid;place-items:center;text-align:center;padding:20px}
-.hero h1{font-size:44px;letter-spacing:1px}.hero p{color:var(--dim);max-width:420px;margin:8px auto 26px}
-@media(max-width:820px){.wrap{display:block}nav.side{width:auto;height:auto;position:static;border-right:0;
-border-bottom:1px solid var(--line);display:flex;flex-wrap:wrap;gap:4px;padding:14px}
-nav.side .lbl,.guild{display:none}main{padding:22px 16px}}
-"""
 
 LOCAL_TIME_JS = """<script>
 document.querySelectorAll('[data-ts]').forEach(e=>{const d=new Date(+e.dataset.ts*1000);
@@ -174,13 +125,13 @@ def layout(title: str, body: str, user=None, guild: Optional[discord.Guild] = No
         links = "".join(
             f'<a class="{"on" if key == active else ""}" href="/g/{guild.id}/{key}">{esc(SECTION[key][1])}</a>'
             for key in sections)
-        side = (f'<nav class="side"><div class="brand"><a href="/" style="text-decoration:none"><span>decipher</span></a></div>'
+        side = (f'<nav class="side"><div class="brand"><a href="/" style="text-decoration:none"><span>azi</span></a></div>'
                 f'<div class="guild">{icon}<div><b>{esc(guild.name)}</b><br><small class="note">{guild.member_count} members</small></div></div>'
                 f'<a class="{"on" if active == "home" else ""}" href="/g/{guild.id}">Overview</a>'
                 f'<div class="lbl">Sections</div>{links}<div class="lbl">You</div>'
                 f'<a href="/">Servers</a><a href="/logout">Log out ({esc(user["name"]) if user else ""})</a></nav>')
     return (f'<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" '
-            f'content="width=device-width,initial-scale=1"><title>{esc(title)} · decipher</title>'
+            f'content="width=device-width,initial-scale=1"><title>{esc(title)} · azi</title>'
             f'<style>{CSS}</style></head><body><div class="wrap">{side}<main>{body}</main></div>{LOCAL_TIME_JS}</body></html>')
 
 
@@ -222,7 +173,7 @@ class Dashboard(commands.Cog, name="Dashboard"):
     async def cog_load(self):
         self.bot.add_check(self.module_check)
         self.flush_counts.start()
-        app = web.Application(client_max_size=2 * 1024 * 1024)
+        app = web.Application(client_max_size=10 * 1024 * 1024)
         app.add_routes([
             web.get("/", self.home), web.get("/login", self.login), web.get("/callback", self.callback),
             web.get("/logout", self.logout), web.get("/g/{gid}", self.overview),
@@ -297,7 +248,7 @@ class Dashboard(commands.Cog, name="Dashboard"):
             await self.capture_transcript(message)
 
     async def capture_transcript(self, message: discord.Message):
-        """Jail and feedback transcripts the bot posts in the logs also get saved for the dashboard."""
+        """Jail transcripts the bot posts in the logs also get saved for the dashboard (tickets save their own)."""
         for a in message.attachments:
             m = TRANSCRIPT_FILE.match(a.filename)
             if not m:
@@ -391,8 +342,7 @@ class Dashboard(commands.Cog, name="Dashboard"):
             setup_note = "" if (DASH_URL and CLIENT_SECRET) else (
                 '<p class="note">Login isn\'t configured yet: run the dashboard setup script on the server.</p>')
             return web.Response(content_type="text/html", text=layout("Login", (
-                f'<div class="center"><div class="hero"><h1><span style="background:var(--prism);-webkit-background-clip:text;'
-                f'background-clip:text;color:transparent">decipher</span></h1><p>Settings, cases, transcripts and stats '
+                f'<div class="center"><div class="hero"><h1><span class="mark">azi</span></h1><p>Settings, cases, transcripts and stats '
                 f'for your server.</p><a class="btn" href="/login">Log in with Discord</a>{setup_note}</div></div>')))
         tiles = []
         for g in sorted(self.bot.guilds, key=lambda g: g.name.lower()):
@@ -468,14 +418,14 @@ class Dashboard(commands.Cog, name="Dashboard"):
         cases = db.execute("SELECT COUNT(*) FROM cases WHERE guild_id=?", (gid,)).fetchone()[0]
         jailed = db.execute("SELECT COUNT(*) FROM jailed WHERE guild_id=?", (gid,)).fetchone()[0]
         try:
-            fb = db.execute("SELECT COUNT(*) FROM feedback_sessions WHERE guild_id=? AND status='open'", (gid,)).fetchone()[0]
+            fb = db.execute("SELECT COUNT(*) FROM tickets WHERE guild_id=? AND status='open'", (gid,)).fetchone()[0]
         except Exception:
             fb = 0
         stats = (f'<div class="grid" style="margin-bottom:22px">'
                  f'<div class="card"><div class="num">{guild.member_count}</div><small class="note">members</small></div>'
                  f'<div class="card"><div class="num">{cases}</div><small class="note">cases</small></div>'
                  f'<div class="card"><div class="num">{jailed}</div><small class="note">in jail</small></div>'
-                 f'<div class="card"><div class="num">{fb}</div><small class="note">open feedback</small></div></div>')
+                 f'<div class="card"><div class="num">{fb}</div><small class="note">open tickets</small></div></div>')
         tiles = "".join(f'<a class="tile" href="/g/{gid}/{key}"><b>{esc(label)}</b><small>{esc(desc)}</small></a>'
                         for key, label, _, desc in SECTIONS if key in secs)
         body = f'<h1>{esc(guild.name)}</h1><p class="sub">Overview</p>{stats}<div class="grid">{tiles}</div>'
@@ -515,32 +465,44 @@ class Dashboard(commands.Cog, name="Dashboard"):
                     f'<label>Modules <small>· unticked modules stop working on this server</small></label>{mods}')
         if section == "logging":
             return (f'<label>Log channel <small>· mod actions, server changes, deleted messages</small></label>'
-                    f'<select name="log_channel_id">{self.channel_options(guild, g("log_channel_id"), none_label="(create #mod-logs)")}</select>')
+                    f'<select name="log_channel_id">{self.channel_options(guild, g("log_channel_id"), none_label="(not set)")}</select>')
         if section == "welcome":
-            from modules.welcome import DEFAULT_AUTOROLES, DEFAULT_CHANNEL_ID
+            from modules.welcome import DEFAULT_TEXT, DEFAULT_TITLE, image_path
             on = " checked" if g("welcome_enabled", True) else ""
+            has_image = image_path(guild.id) is not None
+            image_note = ('<span class="note">A banner is uploaded.</span> <label class="check" style="display:inline-flex">'
+                          '<input type="checkbox" name="remove_image" value="1"> Remove it</label>') if has_image else \
+                '<span class="note">No banner yet.</span>'
             return (f'<label class="check"><input type="checkbox" name="welcome_enabled" value="1"{on}> Send welcome messages</label>'
                     f'<div class="row"><div><label>Welcome channel</label><select name="welcome_channel_id">'
-                    f'{self.channel_options(guild, g("welcome_channel_id", DEFAULT_CHANNEL_ID), none_label="(system channel)")}</select></div>'
+                    f'{self.channel_options(guild, g("welcome_channel_id"), none_label="(not set)")}</select></div>'
                     f'<div><label>Rules channel</label><select name="rules_channel_id">'
-                    f'{self.channel_options(guild, g("rules_channel_id"), none_label="(auto-detect)")}</select></div></div>'
+                    f'{self.channel_options(guild, g("rules_channel_id"), none_label="(server rules channel)")}</select></div></div>'
+                    f'<label>Title</label><input type="text" name="welcome_title" maxlength="256" '
+                    f'value="{esc(g("welcome_title") or DEFAULT_TITLE)}">'
+                    f'<label>Message <small>· {{user}} {{name}} {{server}} {{count}} {{rules}}</small></label>'
+                    f'<textarea name="welcome_text" rows="4" maxlength="2000">{esc(g("welcome_text") or DEFAULT_TEXT)}</textarea>'
+                    f'<label>Banner image <small>· PNG, JPG, GIF or WebP, up to 8 MB</small></label>'
+                    f'<input type="file" name="welcome_image" accept="image/png,image/jpeg,image/gif,image/webp"> {image_note}'
                     f'<label>Autoroles <small>· given to everyone who joins · ctrl/cmd-click for several</small></label>'
-                    f'<select name="autorole_ids" multiple>{self.role_options(guild, g("autorole_ids", DEFAULT_AUTOROLES))}</select>')
+                    f'<select name="autorole_ids" multiple>{self.role_options(guild, g("autorole_ids", []))}</select>')
         if section == "jail":
             return (f'<div class="row"><div><label>Jail role</label><select name="jail_role_id">'
-                    f'{self.role_options(guild, [g("jail_role_id")] if g("jail_role_id") else [], none_label="(create automatically)")}'
+                    f'{self.role_options(guild, [g("jail_role_id")] if g("jail_role_id") else [], none_label="(not set)")}'
                     f'</select></div><div><label>Jail channel</label><select name="jail_channel_id">'
-                    f'{self.channel_options(guild, g("jail_channel_id"), none_label="(create #jail)")}</select></div></div>'
-                    f'<p class="note">If you pick your own role, make sure it can\'t see other channels. '
-                    f'Leaving it automatic lets the bot set that up.</p>')
-        if section == "feedback":
-            from modules.feedback import DEFAULT_CATEGORY_ID
-            return (f'<label>Feedback category <small>· new feedback channels go here</small></label>'
-                    f'<select name="feedback_category_id">{self.channel_options(guild, g("feedback_category_id", DEFAULT_CATEGORY_ID), "category", "(none)")}</select>'
-                    f'<div class="row"><div><label>Media log</label><select name="feedback_media_channel_id">'
-                    f'{self.channel_options(guild, g("feedback_media_channel_id"), none_label="(create #feedback-media)")}</select></div>'
-                    f'<div><label>Transcript log</label><select name="feedback_log_channel_id">'
-                    f'{self.channel_options(guild, g("feedback_log_channel_id"), none_label="(create #feedback-logs)")}</select></div></div>')
+                    f'{self.channel_options(guild, g("jail_channel_id"), none_label="(not set)")}</select></div></div>'
+                    f'<p class="note">When you save, Azi hides every channel from the jail role and opens the '
+                    f'jail channel for it. The role has to be below Azi\'s own role.</p>')
+        if section == "tickets":
+            return (f'<label>Ticket category <small>· a private staff channel opens here for every ticket</small></label>'
+                    f'<select name="feedback_category_id">{self.channel_options(guild, g("feedback_category_id"), "category", "(not set)")}</select>'
+                    f'<label>Panel channel <small>· where the Open ticket button lives</small></label>'
+                    f'<select name="ticket_panel_channel_id">{self.channel_options(guild, g("ticket_panel_channel_id"), none_label="(not set)")}</select>'
+                    f'<div class="row"><div><label>Transcript log</label><select name="feedback_log_channel_id">'
+                    f'{self.channel_options(guild, g("feedback_log_channel_id"), none_label="(not set)")}</select></div>'
+                    f'<div><label>Media log</label><select name="feedback_media_channel_id">'
+                    f'{self.channel_options(guild, g("feedback_media_channel_id"), none_label="(not set)")}</select></div></div>'
+                    f'<label class="check"><input type="checkbox" name="post_panel" value="1"> Post or refresh the panel when saving</label>')
         if section == "access":
             grants = g("dash_roles", {})
             rows = []
@@ -560,7 +522,7 @@ class Dashboard(commands.Cog, name="Dashboard"):
         sess, guild, member = self.context(request, section)
         _, label, _, desc = SECTION[section]
         note = f'<div class="card flash">{esc(flash)}</div>' if flash else ""
-        body = (f'<h1>{esc(label)}</h1><p class="sub">{esc(desc)}</p>{note}<form method="post" class="card">'
+        body = (f'<h1>{esc(label)}</h1><p class="sub">{esc(desc)}</p>{note}<form method="post" class="card" enctype="multipart/form-data">'
                 f'{self.csrf_input(sess)}{self.settings_form(section, guild, sess)}'
                 f'<div style="margin-top:18px"><button>Save</button></div></form>')
         return self.page(label, body, sess, guild, member, section)
@@ -583,6 +545,7 @@ class Dashboard(commands.Cog, name="Dashboard"):
         def roles(name):
             return [int(v) for v in data.getall(name, []) if v.isdigit() and guild.get_role(int(v))]
 
+        flash = "Saved."
         if section == "general":
             prefix = data.get("prefix", "").strip()
             if not (1 <= len(prefix) <= 5) or " " in prefix:
@@ -593,22 +556,46 @@ class Dashboard(commands.Cog, name="Dashboard"):
         elif section == "logging":
             save_settings(guild.id, {"log_channel_id": channel("log_channel_id")})
         elif section == "welcome":
+            from modules.welcome import IMAGE_DIR
             save_settings(guild.id, {"welcome_enabled": data.get("welcome_enabled") == "1",
                                      "welcome_channel_id": channel("welcome_channel_id"),
                                      "rules_channel_id": channel("rules_channel_id"),
+                                     "welcome_title": str(data.get("welcome_title", "")).strip()[:256] or None,
+                                     "welcome_text": str(data.get("welcome_text", "")).strip()[:2000] or None,
                                      "autorole_ids": roles("autorole_ids")})
+            path = IMAGE_DIR / f"{guild.id}.img"
+            upload = data.get("welcome_image")
+            if data.get("remove_image") == "1":
+                path.unlink(missing_ok=True)
+            elif upload is not None and getattr(upload, "file", None) is not None:
+                blob = upload.file.read(8 * 1024 * 1024 + 1)
+                if blob and len(blob) <= 8 * 1024 * 1024 and blob[:4] in (b"\x89PNG", b"\xff\xd8\xff\xe0",
+                                                                         b"\xff\xd8\xff\xe1", b"\xff\xd8\xff\xdb",
+                                                                         b"GIF8", b"RIFF"):
+                    IMAGE_DIR.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(blob)
+                elif blob:
+                    flash = "Saved, but the banner wasn't a PNG/JPG/GIF/WebP under 8 MB, so it was skipped."
         elif section == "jail":
             r = roles("jail_role_id")
             save_settings(guild.id, {"jail_role_id": r[0] if r else None, "jail_channel_id": channel("jail_channel_id")})
-        elif section == "feedback":
+            jail = self.bot.get_cog("Jail")
+            if jail and r and channel("jail_channel_id"):
+                asyncio.create_task(jail.apply_role(guild))
+                flash = "Saved. Setting up channel permissions for the jail role in the background."
+        elif section == "tickets":
             save_settings(guild.id, {"feedback_category_id": channel("feedback_category_id", "category"),
+                                     "ticket_panel_channel_id": channel("ticket_panel_channel_id"),
                                      "feedback_media_channel_id": channel("feedback_media_channel_id"),
                                      "feedback_log_channel_id": channel("feedback_log_channel_id")})
+            tickets = self.bot.get_cog("Tickets")
+            if data.get("post_panel") == "1" and tickets:
+                flash = "Saved. " + await tickets.post_panel(guild)
         elif section == "access":
             save_settings(guild.id, {"dash_roles": {key: roles(f"grant_{key}") for key, *_ in SECTIONS
                                                     if key != "access"}})
         log.info("%s changed %s settings in %s", sess["name"], section, guild.name)
-        return await self.settings_page(request, flash="Saved.")
+        return await self.settings_page(request, flash=flash)
 
     # ---------- cases ----------
     def user_label(self, uid: int) -> str:
@@ -716,17 +703,17 @@ class Dashboard(commands.Cog, name="Dashboard"):
     async def transcripts(self, request: web.Request):
         sess, guild, member = self.context(request, "transcripts")
         kind = request.query.get("kind", "")
-        if kind in ("jail", "feedback"):
+        if kind in ("jail", "ticket", "feedback"):
             rows = db.execute("SELECT id, kind, title, created_at FROM transcripts WHERE guild_id=? AND kind=? "
                               "ORDER BY id DESC LIMIT 200", (guild.id, kind)).fetchall()
         else:
             rows = db.execute("SELECT id, kind, title, created_at FROM transcripts WHERE guild_id=? "
                               "ORDER BY id DESC LIMIT 200", (guild.id,)).fetchall()
         tabs = " ".join(f'<a class="btn {"" if kind == k else "ghost"}" href="?kind={k}">{label}</a>'
-                        for k, label in (("", "All"), ("jail", "Jail"), ("feedback", "Feedback")))
+                        for k, label in (("", "All"), ("jail", "Jail"), ("ticket", "Tickets"), ("feedback", "Old feedback")))
         trs = "".join(f'<tr><td><span class="pill">{esc(r["kind"])}</span></td><td><a href="/g/{guild.id}/transcripts/'
                       f'{r["id"]}">{esc(r["title"])}</a></td><td>{when(r["created_at"])}</td></tr>' for r in rows)
-        body = (f'<h1>Transcripts</h1><p class="sub">Closed jail and feedback conversations. Media is in the log '
+        body = (f'<h1>Transcripts</h1><p class="sub">Closed jail and ticket conversations. Media is in the log '
                 f'channels, linked from each transcript.</p><p>{tabs}</p><div class="card"><table><tr><th>Type</th>'
                 f'<th>Title</th><th>Closed</th></tr>{trs or "<tr><td colspan=3 class=note>Nothing yet.</td></tr>"}</table></div>')
         return self.page("Transcripts", body, sess, guild, member, "transcripts")
@@ -762,7 +749,7 @@ class Dashboard(commands.Cog, name="Dashboard"):
 
         mod = per_day("SELECT created_at FROM cases WHERE guild_id=? AND created_at>=?", (guild.id, start))
         try:
-            fb = per_day("SELECT opened_at FROM feedback_sessions WHERE guild_id=? AND opened_at>=?", (guild.id, start))
+            fb = per_day("SELECT opened_at FROM tickets WHERE guild_id=? AND opened_at>=?", (guild.id, start))
         except Exception:
             fb = [0] * len(days)
         actions = db.execute("SELECT action, COUNT(*) c FROM cases WHERE guild_id=? AND created_at>=? GROUP BY action "
@@ -783,8 +770,8 @@ class Dashboard(commands.Cog, name="Dashboard"):
                 f'when the dashboard was installed.</p>{totals}'
                 f'<h2>Members</h2><div class="card">{bar_chart(days, [("joins", "#47e6a0", joins), ("leaves", "#ff5f6d", leaves)])}</div>'
                 f'<h2>Messages</h2><div class="card">{bar_chart(days, [("messages", "#3fb5ff", msgs)])}</div>'
-                f'<h2>Moderation & feedback</h2><div class="card">'
-                f'{bar_chart(days, [("mod actions", "#a66bff", mod), ("feedback opened", "#ffc371", fb)])}</div>'
+                f'<h2>Moderation & tickets</h2><div class="card">'
+                f'{bar_chart(days, [("mod actions", "#a66bff", mod), ("tickets opened", "#ffc371", fb)])}</div>'
                 f'<div class="row"><div class="card"><b>Actions</b><table>{breakdown}</table></div>'
                 f'<div class="card"><b>Most active moderators</b><table>{mods}</table></div></div>')
         return self.page("Stats", body, sess, guild, member, "stats")
