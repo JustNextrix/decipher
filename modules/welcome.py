@@ -44,23 +44,34 @@ def fill(template: str, member: discord.Member) -> str:
     return template
 
 
+def colour_of(value) -> discord.Colour:
+    try:
+        return discord.Colour(int(str(value).lstrip("#"), 16)) if value else COLOR
+    except ValueError:
+        return COLOR
+
+
 def welcome_message(member: discord.Member):
     """Content, embed and optional banner file for a welcome."""
     g = member.guild
+    footer = get_setting(g.id, "welcome_footer", True)
     e = discord.Embed(
         title=fill(get_setting(g.id, "welcome_title") or DEFAULT_TITLE, member)[:256],
         description=fill(get_setting(g.id, "welcome_text") or DEFAULT_TEXT, member)[:4000],
-        color=COLOR,
-        timestamp=discord.utils.utcnow(),
+        color=colour_of(get_setting(g.id, "welcome_color")),
+        timestamp=discord.utils.utcnow() if footer else None,
     )
-    e.set_thumbnail(url=member.display_avatar.url)
-    e.set_footer(text=f"User ID: {member.id}")
+    if get_setting(g.id, "welcome_thumbnail", True):
+        e.set_thumbnail(url=member.display_avatar.url)
+    if footer:
+        e.set_footer(text=f"User ID: {member.id}")
+    content = fill(get_setting(g.id, "welcome_content") or "{user}", member)[:2000]
     file = None
     path = image_path(g.id)
     if path:
         file = discord.File(path, filename="welcome.png")
         e.set_image(url="attachment://welcome.png")
-    return member.mention, e, file
+    return content, e, file
 
 
 class Welcome(commands.Cog, name="Welcome"):

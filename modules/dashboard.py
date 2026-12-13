@@ -492,10 +492,20 @@ class Dashboard(commands.Cog, name="Dashboard"):
                     f'{self.channel_options(guild, g("welcome_channel_id"), none_label="(not set)")}</select></div>'
                     f'<div><label>Rules channel</label><select name="rules_channel_id">'
                     f'{self.channel_options(guild, g("rules_channel_id"), none_label="(server rules channel)")}</select></div></div>'
+                    f'<label>Message above the box <small>\u00b7 e.g. **WELCOME {{user}}** \u00b7 {{user}} pings them</small></label>'
+                    f'<input type="text" name="welcome_content" maxlength="500" value="{esc(g("welcome_content") or "{user}")}">'
                     f'<label>Title</label><input type="text" name="welcome_title" maxlength="256" '
                     f'value="{esc(g("welcome_title") or DEFAULT_TITLE)}">'
-                    f'<label>Message <small>· {{user}} {{name}} {{server}} {{count}} {{rules}}</small></label>'
+                    f'<label>Message <small>· {{user}} {{name}} {{server}} {{count}} {{rules}} · Discord '
+                    f'formatting works: **bold**, __underline__, # big heading, emojis</small></label>'
                     f'<textarea name="welcome_text" rows="4" maxlength="2000">{esc(g("welcome_text") or DEFAULT_TEXT)}</textarea>'
+                    f'<div class="row"><div style="flex:0 0 160px"><label>Stripe color</label><input type="color" '
+                    f'name="welcome_color" value="{esc(g("welcome_color") or "#3a6ff8")}" style="width:100%;height:36px;'
+                    f'background:none;border:1px solid var(--line2);border-radius:8px"></div><div>'
+                    f'<label class="check"><input type="checkbox" name="welcome_thumbnail" value="1"'
+                    f'{" checked" if g("welcome_thumbnail", True) else ""}> Their avatar in the corner</label>'
+                    f'<label class="check"><input type="checkbox" name="welcome_footer" value="1"'
+                    f'{" checked" if g("welcome_footer", True) else ""}> User ID and time at the bottom</label></div></div>'
                     f'<label>Banner image <small>· PNG, JPG, GIF or WebP, up to 8 MB</small></label>'
                     f'<input type="file" name="welcome_image" accept="image/png,image/jpeg,image/gif,image/webp"> {image_note}'
                     f'<label>Autoroles <small>· given to everyone who joins · ctrl/cmd-click for several</small></label>'
@@ -632,6 +642,11 @@ class Dashboard(commands.Cog, name="Dashboard"):
                                      "rules_channel_id": channel("rules_channel_id"),
                                      "welcome_title": str(data.get("welcome_title", "")).strip()[:256] or None,
                                      "welcome_text": str(data.get("welcome_text", "")).strip()[:2000] or None,
+                                     "welcome_content": str(data.get("welcome_content", "")).strip()[:500] or None,
+                                     "welcome_color": data.get("welcome_color") if re.fullmatch(
+                                         r"#[0-9a-fA-F]{6}", str(data.get("welcome_color", ""))) else None,
+                                     "welcome_thumbnail": data.get("welcome_thumbnail") == "1",
+                                     "welcome_footer": data.get("welcome_footer") == "1",
                                      "autorole_ids": roles("autorole_ids")})
             path = IMAGE_DIR / f"{guild.id}.img"
             upload = data.get("welcome_image")
