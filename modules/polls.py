@@ -40,6 +40,10 @@ CREATE TABLE IF NOT EXISTS poll_votes (
 CREATE TABLE IF NOT EXISTS poll_optout (guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
     PRIMARY KEY (guild_id, user_id));
 """)
+try:  # added later: the live results message
+    db.execute("ALTER TABLE polls ADD COLUMN live_message_id INTEGER")
+except Exception:
+    pass
 db.commit()
 
 DM_GAP = 1.5          # seconds between DMs
@@ -107,12 +111,15 @@ class Polls(commands.Cog, name="Polls"):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
         self.senders: Dict[int, asyncio.Task] = {}
+        self.dirty: set = set()  # polls whose live results message needs an update
 
     async def cog_load(self):
         self.closer.start()
+        self.live_updater.start()
 
     async def cog_unload(self):
         self.closer.cancel()
+        self.live_updater.cancel()
         for t in self.senders.values():
             t.cancel()
 
@@ -178,6 +185,7 @@ class Polls(commands.Cog, name="Polls"):
         db.execute("UPDATE polls SET total=? WHERE id=?", (len(people), poll_id))
         db.commit()
         options = json.loads(poll["options"])
+        await self.post_live(poll_id)
         log.info("sending poll #%d to %d people in %s", poll_id, len(people), guild.name)
         for member in people:
             if member.id in already:
@@ -196,9 +204,11 @@ class Polls(commands.Cog, name="Polls"):
             except discord.HTTPException:
                 db.execute("UPDATE polls SET failed=failed+1 WHERE id=?", (poll_id,))  # DMs closed
             db.commit()
+            self.dirty.add(poll_id)
             await asyncio.sleep(DM_GAP)
         db.execute("UPDATE polls SET status='open' WHERE id=? AND status='sending'", (poll_id,))
         db.commit()
+        self.dirty.add(poll_id)
         log.info("poll #%d sent", poll_id)
 
     # ---------- voting ----------
@@ -250,6 +260,7 @@ class Polls(commands.Cog, name="Polls"):
         db.execute("INSERT OR IGNORE INTO poll_votes (poll_id, user_id, emoji) VALUES (?,?,?)",
                    (poll["id"], payload.user_id, emoji))
         db.commit()
+        self.dirty.add(poll["id"])
         await self.refresh_dm(poll, payload.user_id, payload.message_id)
 
     @commands.Cog.listener()
@@ -266,6 +277,7 @@ class Polls(commands.Cog, name="Polls"):
         db.execute("DELETE FROM poll_votes WHERE poll_id=? AND user_id=? AND emoji=?",
                    (poll["id"], payload.user_id, emoji))
         db.commit()
+        self.dirty.add(poll["id"])
         await self.refresh_dm(poll, payload.user_id, payload.message_id)
 
     # ---------- closing ----------
@@ -275,13 +287,60 @@ class Polls(commands.Cog, name="Polls"):
             return
         db.execute("UPDATE polls SET status='closed', closes_at=? WHERE id=?", (now(), poll_id))
         db.commit()
+        self.dirty.discard(poll_id)
+        poll = db.execute("SELECT * FROM polls WHERE id=?", (poll_id,)).fetchone()
+        if not await self.update_live(poll):  # no live message (or it was deleted): post the results fresh
+            channel = self.results_channel(poll)
+            if channel is not None:
+                try:
+                    await channel.send(embed=self.results_embed(poll))
+                except discord.HTTPException:
+                    pass
+
+    # ---------- live results message ----------
+    def results_channel(self, poll) -> Optional[discord.TextChannel]:
         guild = self.bot.get_guild(poll["guild_id"])
-        channel = guild.get_channel(poll["results_channel_id"] or 0) if guild else None
-        if isinstance(channel, discord.TextChannel):
-            try:
-                await channel.send(embed=self.results_embed(poll))
-            except discord.HTTPException:
-                pass
+        ch = guild.get_channel(poll["results_channel_id"] or 0) if guild else None
+        return ch if isinstance(ch, discord.TextChannel) else None
+
+    async def post_live(self, poll_id: int):
+        poll = db.execute("SELECT * FROM polls WHERE id=?", (poll_id,)).fetchone()
+        channel = self.results_channel(poll) if poll else None
+        if channel is None or poll["live_message_id"]:
+            return
+        try:
+            msg = await channel.send(embed=self.results_embed(poll))
+        except discord.HTTPException:
+            return
+        db.execute("UPDATE polls SET live_message_id=? WHERE id=?", (msg.id, poll_id))
+        db.commit()
+
+    async def update_live(self, poll) -> bool:
+        channel = self.results_channel(poll)
+        if channel is None or not poll["live_message_id"]:
+            return False
+        try:
+            await channel.get_partial_message(poll["live_message_id"]).edit(embed=self.results_embed(poll))
+            return True
+        except discord.NotFound:
+            db.execute("UPDATE polls SET live_message_id=NULL WHERE id=?", (poll["id"],))
+            db.commit()
+            return False
+        except discord.HTTPException:
+            return True  # rate limit or hiccup: the next round tries again
+
+    @tasks.loop(seconds=5)
+    async def live_updater(self):
+        """Votes come in fast; the live message is edited at most every 5 seconds per poll."""
+        dirty, self.dirty = self.dirty, set()
+        for poll_id in dirty:
+            poll = db.execute("SELECT * FROM polls WHERE id=?", (poll_id,)).fetchone()
+            if poll is not None and poll["status"] != "closed":
+                await self.update_live(poll)
+
+    @live_updater.before_loop
+    async def before_live(self):
+        await self.bot.wait_until_ready()
 
     def results_embed(self, poll) -> discord.Embed:
         counts, total = results(poll["id"]), voters(poll["id"])
@@ -291,8 +350,17 @@ class Polls(commands.Cog, name="Polls"):
             pct = round(c / total * 100) if total else 0
             bar = "█" * round(pct / 10) + "░" * (10 - round(pct / 10))
             lines.append(f"{o['emoji']} **{discord.utils.escape_markdown(o['label'])}**\n`{bar}` {c} · {pct}%")
-        e = discord.Embed(title=f"Results: {poll['question']}"[:256], description="\n".join(lines), color=COLOR)
-        e.set_footer(text=f"{total} of {poll['sent']} people voted")
+        closed = poll["status"] == "closed"
+        e = discord.Embed(title=f"{'Results' if closed else 'Live results'}: {poll['question']}"[:256],
+                          description="\n".join(lines), color=COLOR)
+        if closed:
+            e.set_footer(text=f"Final \u00b7 {total} of {poll['sent']} people voted")
+        else:
+            sending = f" (still sending, {poll['sent'] + poll['failed']}/{poll['total']})" if poll["status"] == "sending" else ""
+            e.set_footer(text=f"{total} of {poll['sent']} people voted so far{sending} \u00b7 updates live")
+            if poll["closes_at"]:
+                e.add_field(name="Closes", value=discord.utils.format_dt(
+                    datetime.fromtimestamp(poll["closes_at"], timezone.utc), "R"))
         return e
 
     @tasks.loop(minutes=1)
