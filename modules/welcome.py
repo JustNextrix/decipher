@@ -1,6 +1,7 @@
 """Welcome module: greets new members, points them to the rules and gives them the autoroles.
 Everything (channel, texts, banner image, autoroles) is set in the dashboard."""
 import pathlib
+import re
 import shutil
 from typing import Optional
 
@@ -35,13 +36,17 @@ def rules_channel(guild: discord.Guild):
     return ch if isinstance(ch, discord.TextChannel) else guild.rules_channel
 
 
+EMOJI_NAME = re.compile(r"(?<![<\w]):([A-Za-z0-9_]{2,32}):(?!\d)")
+
+
 def fill(template: str, member: discord.Member) -> str:
     rules = rules_channel(member.guild)
     values = {"user": member.mention, "name": member.display_name, "server": member.guild.name,
               "count": str(member.guild.member_count), "rules": rules.mention if rules else "#rules"}
     for key, value in values.items():
         template = template.replace("{" + key + "}", value)
-    return template
+    # :blue_bow: -> the server's own custom emoji with that name (bots can't type them by name like people can)
+    return EMOJI_NAME.sub(lambda m: str(discord.utils.get(member.guild.emojis, name=m.group(1)) or m.group(0)), template)
 
 
 def colour_of(value) -> discord.Colour:
