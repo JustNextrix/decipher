@@ -56,6 +56,7 @@ SECTIONS = [
     ("jail", "Jail", "moderate_members", "Jail role and channel"),
     ("tickets", "Tickets", "moderate_members", "Ticket category, panel and logs"),
     ("agent", "Agent", "manage_guild", "Talking to Azi and letting her manage the server"),
+    ("polls", "Polls", "manage_guild", "Polls Azi sends to everyone's DMs, voted with reactions"),
     ("memory", "Memory", "manage_guild", "What Azi remembers about this server and its people"),
     ("voice", "Voice", "manage_guild", "Azi joins calls, says who joined and talks with people"),
     ("cases", "Cases", "moderate_members", "Every moderation action"),
@@ -542,6 +543,8 @@ class Dashboard(commands.Cog, name="Dashboard"):
                     f'<p class="note">She can create, edit and lock channels, manage roles, time people out and post '
                     f'messages, but only what the person asking is allowed to do. Deleting always needs their button '
                     f'press. Everything she does goes to the log channel.</p>')
+        if section == "polls":
+            return self.polls_form(guild)
         if section == "memory":
             rows = db.execute("SELECT * FROM azi_memory WHERE guild_id=? ORDER BY id DESC", (guild.id,)).fetchall() \
                 if db.execute("SELECT name FROM sqlite_master WHERE name='azi_memory'").fetchone() else []
@@ -594,6 +597,92 @@ class Dashboard(commands.Cog, name="Dashboard"):
             return ('<p class="note">Give extra roles access to single sections. Admins always see everything.</p>'
                     + "".join(rows))
         return ""
+
+    def polls_form(self, guild: discord.Guild) -> str:
+        polls_cog = self.bot.get_cog("Polls")
+        if polls_cog is None:
+            return '<p class="note">The Polls module is turned off (General page).</p>'
+        import json as _json
+        from modules.polls import results, voters
+        roles = self.role_options(guild, [], none_label="(everyone)")
+        rows = []
+        for p in db.execute("SELECT * FROM polls WHERE guild_id=? ORDER BY id DESC LIMIT 20", (guild.id,)).fetchall():
+            counts, total = results(p["id"]), voters(p["id"])
+            bars = ""
+            for o in _json.loads(p["options"]):
+                c = counts.get(o["emoji"], 0)
+                pct = round(c / total * 100) if total else 0
+                bars += (f'<div style="display:flex;gap:12px;align-items:center;margin:4px 0">'
+                         f'<span style="min-width:180px">{esc(o["emoji"]) if not o["emoji"].startswith("<") else ":" + esc(o["emoji"].split(":")[1]) + ":"} '
+                         f'{esc(o["label"])}</span><div style="flex:1;height:8px;background:var(--s2);border-radius:4px">'
+                         f'<div style="width:{pct}%;height:8px;background:var(--accent);border-radius:4px"></div></div>'
+                         f'<span class="mono" style="min-width:72px;text-align:right">{c} \u00b7 {pct}%</span></div>')
+            tag = '<span class="pill">test</span> ' if p["test"] else ""
+            state = {"sending": f'<span class="live"></span>sending {p["sent"] + p["failed"]}/{p["total"]}',
+                     "open": '<span class="live"></span>open', "closed": "closed"}.get(p["status"], p["status"])
+            close = (f'<label class="check" style="margin-top:8px"><input type="checkbox" name="close" value="{p["id"]}"> '
+                     f'Close this poll now</label>') if p["status"] != "closed" else ""
+            closes = (" \u00b7 closes " + when(p["closes_at"])) if p["closes_at"] and p["status"] != "closed" else ""
+            sender = "the Staff Team" if p["as_staff"] else esc(str(self.bot.get_user(p["created_by"]) or "someone"))
+            rows.append(f'<div class="card" style="background:var(--bg)"><b>{tag}#{p["id"]} {esc(p["question"])}</b>'
+                        f'<p class="note" style="margin:4px 0 12px">{state} \u00b7 sent as {sender} \u00b7 '
+                        f'{total} voted \u00b7 {p["sent"]} got it, {p["failed"]} have DMs closed{closes}</p>'
+                        f'{bars}{close}</div>')
+        return (f'<p class="note">Azi DMs the poll to everyone (or one role), one person every 1.5 seconds so Discord '
+                f'doesn\'t flag her as spam. People vote by reacting; every DM also has a \U0001F515 to stop getting polls.</p>'
+                f'<label>Question</label><input type="text" name="question" maxlength="250" placeholder="What should the next event be?">'
+                f'<label>Choices <small>\u00b7 one per line, emoji first \u00b7 :custom_emoji: works</small></label>'
+                f'<textarea name="options" rows="5" placeholder="\U0001F3AE Game night\n\U0001F3AC Movie night\n:blue_bow: Art contest"></textarea>'
+                f'<div class="row"><div><label>Send to</label><select name="role_id">{roles}</select></div>'
+                f'<div><label>Post results in <small>\u00b7 when it closes</small></label><select name="results_channel_id">'
+                f'{self.channel_options(guild, None, none_label="(nowhere)")}</select></div>'
+                f'<div style="flex:0 0 160px"><label>Open for (hours)</label><input type="text" name="hours" value="24" '
+                f'placeholder="0 = until you close it"></div></div>'
+                f'<label>Send as</label>'
+                f'<label class="check"><input type="radio" name="as_staff" value="1" checked> The Staff Team '
+                f'<small class="note">(server name and icon)</small></label>'
+                f'<label class="check"><input type="radio" name="as_staff" value="0"> Me <small class="note">(your name '
+                f'and avatar)</small></label>'
+                f'<label class="check"><input type="checkbox" name="multi" value="1"> People can pick more than one</label>'
+                f'<label class="check"><input type="checkbox" name="test" value="1"> Test: send it only to me '
+                f'<small class="note">(no results posted, nobody else gets it)</small></label>'
+                f'<label class="check"><input type="checkbox" name="confirm" value="1"> Yes, send this poll to their DMs now '
+                f'<small class="note">(not needed for a test)</small></label>'
+                f'<h2>Polls</h2>{"".join(rows) or "<p class=note>No polls yet</p>"}')
+
+    async def polls_save(self, guild: discord.Guild, sess, data) -> str:
+        polls_cog = self.bot.get_cog("Polls")
+        if polls_cog is None:
+            return "The Polls module is turned off."
+        from modules.polls import parse_options
+        closed = [int(v) for v in data.getall("close", []) if v.isdigit()]
+        for pid in closed:
+            if db.execute("SELECT 1 FROM polls WHERE id=? AND guild_id=?", (pid, guild.id)).fetchone():
+                await polls_cog.close(pid)
+        question = " ".join(str(data.get("question", "")).split())[:250]
+        if not question:
+            return f"Closed {len(closed)} poll(s)." if closed else "Nothing to send: the question is empty."
+        options, error = parse_options(str(data.get("options", "")), guild)
+        if error:
+            return f"Not sent. {error}"
+        test = data.get("test") == "1"
+        if data.get("confirm") != "1" and not test:
+            return "Not sent: tick \"Yes, send this poll to their DMs now\" to confirm."
+        role_id = int(data["role_id"]) if str(data.get("role_id", "")).isdigit() and guild.get_role(int(data["role_id"])) else None
+        ch = data.get("results_channel_id", "")
+        results_id = int(ch) if ch.isdigit() and isinstance(guild.get_channel(int(ch)), discord.TextChannel) else None
+        try:
+            hours = max(0.0, min(24 * 30, float(str(data.get("hours", "24")).replace(",", ".") or 0)))
+        except ValueError:
+            hours = 24.0
+        pid = polls_cog.create(guild, sess["user_id"], question, options, data.get("multi") == "1", role_id,
+                               results_id, hours, as_staff=data.get("as_staff", "1") != "0", test=test)
+        if test:
+            return f"Test poll #{pid} sent to your DMs. Vote on it to check it works, then close it below."
+        role = guild.get_role(role_id) if role_id else None
+        count = sum(1 for m in (role.members if role else guild.members) if not m.bot)
+        minutes = max(1, round(count * 1.5 / 60))
+        return f"Poll #{pid} is being sent to {count} people. That takes about {minutes} minute(s); results show up below."
 
     async def settings_page(self, request: web.Request, flash: str = ""):
         section = request.match_info["section"]
@@ -680,6 +769,8 @@ class Dashboard(commands.Cog, name="Dashboard"):
             ids = [int(v) for v in data.getall("agent_channel_ids", []) if v.isdigit()]
             save_settings(guild.id, {"agent_enabled": data.get("agent_enabled") == "1",
                                      "agent_channel_ids": [i for i in ids if isinstance(guild.get_channel(i), discord.TextChannel)]})
+        elif section == "polls":
+            flash = await self.polls_save(guild, sess, data)
         elif section == "memory":
             forget = [int(v) for v in data.getall("forget", []) if v.isdigit()]
             if forget:
