@@ -50,7 +50,7 @@ How you write:
 - Proper grammar, capitals and punctuation. Clean, elegant sentences. Concise: the answer first.
 - Steps or several parts: tidy short bullets. Code in labelled code blocks.
 - A light touch of charm and wit is welcome; sarcasm, roasting and slang are not.
-- Match the language of whoever writes to you (Czech or English).
+- Answer in the language you're told to use further down, whatever language people write in.
 - No emojis, or at most one subtle one. Never use dashes like - or -- as punctuation.
 
 Managing the server:
@@ -285,9 +285,9 @@ class Agent(commands.Cog, name="Agent"):
         messages = [{"role": "system", "content": system}]
         if history:
             messages.append({"role": "system", "content": "Recent chat in this channel:\n" + history})
-        lang = _ai.language_of(text)
-        messages.append({"role": "system", "content": f"{author.display_name} wrote in {lang}. Answer ONLY in "
-                                                      f"{lang}, even if the chat above is in another language."})
+        lang = _ai.reply_language(guild.id, text)
+        messages.append({"role": "system", "content": f"Answer ONLY in {lang}, even if {author.display_name} or the "
+                                                      f"chat above uses another language."})
         images = self.attached_images(message)
         if images:
             messages.append({"role": "system", "content": f"{author.display_name} attached {len(images)} image(s) "

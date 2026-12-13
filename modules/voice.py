@@ -542,10 +542,9 @@ class Voice(commands.Cog, name="Voice"):
         earlier = list(session.transcript)[:-1]
         if earlier:
             messages.append({"role": "system", "content": "What was said in the call so far:\n" + "\n".join(earlier)})
-        lang = _ai.language_of(text)
-        messages.append({"role": "system", "content": f"{member.display_name} just spoke {lang}. Answer ONLY in "
-                                                      f"{lang}, even if earlier lines of the call were in another "
-                                                      f"language."})
+        lang = _ai.reply_language(guild.id, text)
+        messages.append({"role": "system", "content": f"Answer ONLY in {lang}, even if {member.display_name} or "
+                                                      f"earlier lines of the call use another language."})
         messages.append({"role": "user", "content": f"{member.display_name}: {text}"})
         fake = SimpleNamespace(guild=guild, author=member, channel=session.vc.channel)
         confirms: list = []

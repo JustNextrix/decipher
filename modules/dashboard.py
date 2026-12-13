@@ -541,6 +541,10 @@ class Dashboard(commands.Cog, name="Dashboard"):
                    '<p class="note">No AI key on the server yet. Put AI_API_KEY in Azi\'s .env, or set up the userbot.</p>')
             return (f'{key}<label class="check"><input type="checkbox" name="agent_enabled" value="1"{on}> '
                     f'Answer when someone writes "azi, ...", mentions her or replies to her</label>'
+                    f'<label>Language <small>\u00b7 in chat and in calls</small></label><select name="ai_language">'
+                    f'<option value="english"{"" if g("ai_language", "english") == "match" else " selected"}>English only</option>'
+                    f'<option value="match"{" selected" if g("ai_language", "english") == "match" else ""}>'
+                    f'Same as the person (English or Czech)</option></select>'
                     f'<label>Only in these channels <small>· none selected means everywhere</small></label>'
                     f'<select name="agent_channel_ids" multiple>{opts}</select>'
                     f'<p class="note">She can create, edit and lock channels, manage roles, time people out and post '
@@ -860,6 +864,7 @@ class Dashboard(commands.Cog, name="Dashboard"):
         elif section == "agent":
             ids = [int(v) for v in data.getall("agent_channel_ids", []) if v.isdigit()]
             save_settings(guild.id, {"agent_enabled": data.get("agent_enabled") == "1",
+                                     "ai_language": "match" if data.get("ai_language") == "match" else "english",
                                      "agent_channel_ids": [i for i in ids if isinstance(guild.get_channel(i), discord.TextChannel)]})
         elif section == "polls":
             flash = await self.polls_save(guild, sess, data)

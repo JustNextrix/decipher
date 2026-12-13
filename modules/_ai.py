@@ -32,6 +32,14 @@ ENGLISH_WORDS = re.compile(r"\b(the|you|is|are|what|how|why|can|could|please|hey
                            r"i|my|me|we|your|time|make|create|tell|delete|channel)\b", re.I)
 
 
+def reply_language(guild_id: int, text: str) -> str:
+    """English unless the server picked "same as the person" on the dashboard's Agent page."""
+    from modules._db import get_setting
+    if get_setting(guild_id, "ai_language", "english") == "match":
+        return language_of(text)
+    return "English"
+
+
 def language_of(text: str) -> str:
     """'Czech' or 'English' for a short message, so replies don't drift into the other language."""
     cz = len(CZECH_LETTERS.findall(text)) * 2 + len(CZECH_WORDS.findall(text))
