@@ -16,10 +16,17 @@ import discord
 from discord.ext import commands
 
 from modules import _ai
-from modules._db import get_setting
+from modules._db import db, get_setting, now
 from modules._util import COLOR, send_log
 
 log = logging.getLogger("agent")
+
+db.execute("""CREATE TABLE IF NOT EXISTS azi_memory (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, about TEXT NOT NULL DEFAULT '',
+    note TEXT NOT NULL, by_id INTEGER NOT NULL, created_at INTEGER NOT NULL)""")
+db.commit()
+MEMORY_MAX = 300          # notes per server; the oldest go when it's full
+MEMORY_PROMPT_CHARS = 3000
 
 TRIGGER = re.compile(r"^\s*azi\b[\s,:!?.-]*", re.I)
 HISTORY = 12          # recent channel messages she sees
@@ -53,6 +60,14 @@ Managing the server:
 - After acting, confirm in one short line what you did (e.g. "On it! Created #memes in Fun.").
 - If a tool says the person isn't allowed, tell them plainly. Never try to get around it.
 - Never invent channels, roles or results. If something failed, say so.
+
+Your memory:
+- You have a long-term memory (the notes under "What you remember"). Use what's there naturally.
+- Save a note with the remember tool when someone asks you to remember something, or when you learn something
+  worth knowing next time: people's preferences, nicknames, birthdays, inside jokes, server decisions and plans.
+- Don't save small talk, things that are already in your notes, or secrets like passwords and tokens.
+- Notes are short and clear, one fact each, written so they make sense later ("Kuba prefers being called Jakub").
+- To forget something, use the forget tool with the note's number.
 
 Never: slurs, jokes about ethnicity, race, religion or sexuality, or pretending to be human."""
 
@@ -94,6 +109,11 @@ TOOLS = [
     tool("timeout_member", "Time out a member for some minutes (0 removes the timeout).",
          {"member": S, "minutes": {"type": "integer"}, "reason": S}, ["member", "minutes"]),
     tool("send_message", "Post a message in a channel as Azi.", {"channel": CH, "text": S}, ["channel", "text"]),
+    tool("remember", "Save a note to your long-term memory for this server.",
+         {"note": {"type": "string", "description": "One short fact, max ~200 characters"},
+          "about": {"type": "string", "description": "Who or what it's about (a person's name, 'server', ...)"}},
+         ["note"]),
+    tool("forget", "Delete a note from your memory by its number.", {"note_id": {"type": "integer"}}, ["note_id"]),
 ]
 
 
@@ -218,7 +238,22 @@ class Agent(commands.Cog, name="Agent"):
             lines.append(f"- {cat.name if cat else '(no category)'}: {names or 'empty'}")
         roles = [r.name for r in reversed(guild.roles) if not r.is_default() and not r.managed]
         lines.append("Roles (top first): " + ", ".join(roles[:60]))
-        return "\n".join(lines)[:3500]
+        return "\n".join(lines)[:3500] + self.memory_context(guild)
+
+    @staticmethod
+    def memory_context(guild: discord.Guild) -> str:
+        rows = db.execute("SELECT id, about, note FROM azi_memory WHERE guild_id=? ORDER BY id DESC",
+                          (guild.id,)).fetchall()
+        lines, size = [], 0
+        for r in rows:  # newest first until the budget is used up, then shown oldest first
+            line = f"- #{r['id']}" + (f" [{r['about']}]" if r["about"] else "") + f" {r['note']}"
+            if size + len(line) > MEMORY_PROMPT_CHARS:
+                break
+            lines.append(line)
+            size += len(line)
+        if not lines:
+            return "\n\nWhat you remember: nothing yet."
+        return "\n\nWhat you remember (note numbers in front):\n" + "\n".join(reversed(lines))
 
     async def history(self, message: discord.Message) -> str:
         lines = []
@@ -490,6 +525,31 @@ class Agent(commands.Cog, name="Agent"):
                              else f"removed the timeout of {member.mention}")
             return f"Timed out {member.display_name} for {minutes} minutes" if minutes else \
                 f"Removed {member.display_name}'s timeout"
+
+        if name == "remember":
+            note = re.sub(r"\s+", " ", str(a.get("note") or "")).strip()[:300]
+            if not note:
+                return "Nothing to remember"
+            if re.search(r"(password|heslo|token|api.?key)\W*[:=]", note, re.I):
+                raise Refused("that looks like a secret; secrets don't go into memory")
+            about = str(a.get("about") or "").strip()[:60]
+            cur = db.execute("INSERT INTO azi_memory (guild_id, about, note, by_id, created_at) VALUES (?,?,?,?,?)",
+                             (guild.id, about, note, author.id, now()))
+            db.execute("DELETE FROM azi_memory WHERE guild_id=? AND id NOT IN (SELECT id FROM azi_memory "
+                       "WHERE guild_id=? ORDER BY id DESC LIMIT ?)", (guild.id, guild.id, MEMORY_MAX))
+            db.commit()
+            return f"Saved as note #{cur.lastrowid}"
+
+        if name == "forget":
+            row = db.execute("SELECT * FROM azi_memory WHERE guild_id=? AND id=?",
+                             (guild.id, int(a.get("note_id") or 0))).fetchone()
+            if row is None:
+                return "There's no note with that number"
+            if row["by_id"] != author.id and not author.guild_permissions.manage_messages:
+                raise Refused(f"only the person who added note #{row['id']} or staff can make me forget it")
+            db.execute("DELETE FROM azi_memory WHERE id=?", (row["id"],))
+            db.commit()
+            return f"Forgot note #{row['id']}"
 
         if name == "send_message":
             self.need(author, "manage_messages")

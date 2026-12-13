@@ -56,6 +56,7 @@ SECTIONS = [
     ("jail", "Jail", "moderate_members", "Jail role and channel"),
     ("tickets", "Tickets", "moderate_members", "Ticket category, panel and logs"),
     ("agent", "Agent", "manage_guild", "Talking to Azi and letting her manage the server"),
+    ("memory", "Memory", "manage_guild", "What Azi remembers about this server and its people"),
     ("voice", "Voice", "manage_guild", "Azi joins calls, says who joined and talks with people"),
     ("cases", "Cases", "moderate_members", "Every moderation action"),
     ("warnings", "Warnings", "moderate_members", "All warnings"),
@@ -531,6 +532,22 @@ class Dashboard(commands.Cog, name="Dashboard"):
                     f'<p class="note">She can create, edit and lock channels, manage roles, time people out and post '
                     f'messages, but only what the person asking is allowed to do. Deleting always needs their button '
                     f'press. Everything she does goes to the log channel.</p>')
+        if section == "memory":
+            rows = db.execute("SELECT * FROM azi_memory WHERE guild_id=? ORDER BY id DESC", (guild.id,)).fetchall() \
+                if db.execute("SELECT name FROM sqlite_master WHERE name='azi_memory'").fetchone() else []
+            trs = "".join(
+                f'<tr><td class="mono">#{r["id"]}</td><td>{esc(r["about"]) or "<span class=note>-</span>"}</td>'
+                f'<td>{esc(r["note"])}</td><td>{self.user_label(r["by_id"])}<br>{when(r["created_at"])}</td>'
+                f'<td><label class="check" style="margin:0"><input type="checkbox" name="forget" value="{r["id"]}"> '
+                f'Forget</label></td></tr>' for r in rows)
+            return (f'<p class="note">Azi saves notes when someone asks her to remember something or when she learns '
+                    f'something worth keeping. She reads them before every answer, in chat and in calls.</p>'
+                    f'<div class="row"><div><label>Add a note</label><input type="text" name="note" maxlength="300" '
+                    f'placeholder="Kuba prefers being called Jakub"></div><div style="flex:0 0 200px"><label>About</label>'
+                    f'<input type="text" name="about" maxlength="60" placeholder="Kuba"></div></div>'
+                    f'<div style="overflow:auto;margin-top:16px"><table><tr><th>Note</th><th>About</th><th>What</th>'
+                    f'<th>Saved by</th><th></th></tr>{trs or "<tr><td colspan=5 class=note>Nothing yet</td></tr>"}'
+                    f'</table></div>')
         if section == "voice":
             from modules.voice import VOICES
             on = " checked" if g("voice_enabled", False) else ""
@@ -648,6 +665,17 @@ class Dashboard(commands.Cog, name="Dashboard"):
             ids = [int(v) for v in data.getall("agent_channel_ids", []) if v.isdigit()]
             save_settings(guild.id, {"agent_enabled": data.get("agent_enabled") == "1",
                                      "agent_channel_ids": [i for i in ids if isinstance(guild.get_channel(i), discord.TextChannel)]})
+        elif section == "memory":
+            forget = [int(v) for v in data.getall("forget", []) if v.isdigit()]
+            if forget:
+                db.execute(f"DELETE FROM azi_memory WHERE guild_id=? AND id IN ({','.join('?' * len(forget))})",
+                           [guild.id, *forget])
+            note = " ".join(str(data.get("note", "")).split())[:300]
+            if note:
+                db.execute("INSERT INTO azi_memory (guild_id, about, note, by_id, created_at) VALUES (?,?,?,?,?)",
+                           (guild.id, str(data.get("about", "")).strip()[:60], note, sess["user_id"], now()))
+            db.commit()
+            flash = f"Saved. Forgot {len(forget)} note(s)." if forget else "Saved."
         elif section == "voice":
             from modules.voice import VOICES
             ids = [int(v) for v in data.getall("voice_channel_ids", []) if v.isdigit()]
