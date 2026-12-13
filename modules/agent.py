@@ -4,6 +4,7 @@ Same brain and key as the userbot (see modules/_ai.py), with the sleek persona. 
 is checked against the permissions of the person who asked, so nobody can use Azi to do more than
 they could do themselves. Deleting things always needs a button press from that person."""
 import asyncio
+import io
 import json
 import logging
 import re
@@ -114,7 +115,10 @@ TOOLS = [
           "embed_title": S, "embed_text": {"type": "string", "description": "Embed body; Discord markdown works"},
           "embed_color": {"type": "string", "description": "hex like #3a6ff8 (default Azi blue)"},
           "embed_image_url": {"type": "string", "description": "https link to a big image"},
-          "embed_footer": S}, ["channel"]),
+          "embed_footer": S,
+          "use_attached_image": {"type": "boolean", "description": "true = use the image the person attached to "
+                                                                  "their message as the big embed image (banner)"}},
+         ["channel"]),
     tool("remember", "Save a note to your long-term memory for this server.",
          {"note": {"type": "string", "description": "One short fact, max ~200 characters"},
           "about": {"type": "string", "description": "Who or what it's about (a person's name, 'server', ...)"}},
@@ -284,6 +288,11 @@ class Agent(commands.Cog, name="Agent"):
         lang = _ai.language_of(text)
         messages.append({"role": "system", "content": f"{author.display_name} wrote in {lang}. Answer ONLY in "
                                                       f"{lang}, even if the chat above is in another language."})
+        images = self.attached_images(message)
+        if images:
+            messages.append({"role": "system", "content": f"{author.display_name} attached {len(images)} image(s) "
+                                                          f"({', '.join(a.filename for a in images)}). When they want it "
+                                                          f"in an embed (banner, picture), set use_attached_image."})
         messages.append({"role": "user", "content": f"{author.display_name}: {text}"})
         confirms: list = []
         for _ in range(MAX_ROUNDS):
@@ -563,20 +572,38 @@ class Agent(commands.Cog, name="Agent"):
             if not isinstance(ch, discord.TextChannel) or not ch.permissions_for(author).send_messages:
                 raise Refused(f"{author.display_name} can't post in that channel")
             from modules import _embeds
-            e = None
-            if any(a.get(k) for k in ("embed_title", "embed_text", "embed_image_url", "embed_footer")):
+            e, files = None, []
+            if a.get("use_attached_image"):
+                images = self.attached_images(message)
+                if not images:
+                    return "Failed: there's no image attached to their message"
+                # re-uploaded with the post: Discord's links to attachments expire after a while
+                files = [discord.File(io.BytesIO(await images[0].read()), filename="image.png")]
+            if files or any(a.get(k) for k in ("embed_title", "embed_text", "embed_image_url", "embed_footer")):
                 e, error = _embeds.build(guild, a.get("embed_title") or "", a.get("embed_text") or "",
                                          a.get("embed_color") or "", footer=a.get("embed_footer") or "",
-                                         image_url=a.get("embed_image_url") or "")
+                                         image_url="" if files else (a.get("embed_image_url") or ""),
+                                         has_upload=bool(files))
                 if e is None:
                     return f"Failed: {error}"
             text = _embeds.emojis((a.get("text") or "").strip(), guild)[:2000] or None
             if text is None and e is None:
                 return "Failed: nothing to post (no text and no embed)"
-            await ch.send(text, embed=e, allowed_mentions=discord.AllowedMentions.none())
-            return f"Posted in {ch.mention}" + (" (with an embed)" if e else "")
+            await ch.send(text, embed=e, files=files, allowed_mentions=discord.AllowedMentions.none())
+            return f"Posted in {ch.mention}" + (" (with an embed" + (" and the attached image)" if files else ")")
+                                                if e else "")
 
         return f"Unknown tool {name}"
+
+    @staticmethod
+    def attached_images(message) -> list:
+        """Images on the request itself, or on the message it replies to."""
+        found = [a for a in getattr(message, "attachments", None) or []
+                 if (a.content_type or "").startswith("image/")]
+        ref = getattr(message, "reference", None)
+        if not found and ref is not None and isinstance(ref.resolved, discord.Message):
+            found = [a for a in ref.resolved.attachments if (a.content_type or "").startswith("image/")]
+        return found
 
     @staticmethod
     def protected(guild: discord.Guild, ch) -> Optional[str]:
