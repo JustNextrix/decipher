@@ -60,7 +60,7 @@ NAME_JUNK = re.compile(r"[^\w\s'.-]", re.UNICODE)
 LOBBY = re.compile(r"lobby|join.?to.?create|create.?(a.?)?(vc|voice|channel|room)|\+\s*(new|create)|vytvo[řr]", re.I)
 
 # listening
-SILENCE_SECS = 0.8       # pause that ends a sentence
+SILENCE_SECS = 0.6       # pause that ends a sentence
 MIN_SPEECH_SECS = 0.5
 MAX_SPEECH_SECS = 15
 FOLLOWUP_SECS = 10       # after Azi spoke, people can answer without saying her name...
@@ -225,7 +225,9 @@ class CallSession:
                     asyncio.create_task(self.heard(uid, pcm))
 
     async def heard(self, uid: int, pcm: bytes):
+        t0 = time.monotonic()
         text = await self.cog.transcribe(pcm)
+        t1 = time.monotonic()
         if not text:
             return
         member = self.guild.get_member(uid)
@@ -250,11 +252,20 @@ class CallSession:
         self.talking_to = uid
         self.busy = True
         try:
+            t2 = time.monotonic()
             reply = await self.cog.answer(self, member, text)
+            t3 = time.monotonic()
             if reply:
                 self.transcript.append(f"Azi: {reply}")
+                self.cog.voice_secs = 0.0
                 await self.cog.speak_now(self.guild, reply)
                 self.spoke_at = time.monotonic()
+                timing = (f"{SILENCE_SECS:.1f}s pause + {t1 - t0:.1f}s hearing ({self.cog.ears_used}) + "
+                          f"{t2 - t1:.1f}s is-it-for-me + {t3 - t2:.1f}s thinking ({_ai.LAST_MODEL}) + "
+                          f"{self.cog.voice_secs:.1f}s voice ({self.cog.voice_used}) = "
+                          f"{SILENCE_SECS + t3 - t0 + self.cog.voice_secs:.1f}s")
+                self.cog.last_timing = timing
+                log.info("answer timing: %s", timing)
         finally:
             self.busy = False
 
@@ -275,6 +286,9 @@ class Voice(commands.Cog, name="Voice"):
         self.groq_cooldown = 0.0
         self.stt_cooldown: Dict[str, float] = {}
         self.last_problem = ""
+        self.last_timing = ""
+        self.ears_used = self.voice_used = "-"
+        self.voice_secs = 0.0
         self.locks: Dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
         self.http: Optional[aiohttp.ClientSession] = None
 
@@ -351,12 +365,15 @@ class Voice(commands.Cog, name="Voice"):
         key = (text.lower(), voice)
         if key in self.cache and os.path.exists(self.cache[key]):
             self.cache.move_to_end(key)
+            self.voice_used = "cached"
             return self.cache[key]
         path = None
         if API_KEY and not czech and time.time() > self.groq_cooldown:
             path = await self.tts_groq(text, voice)
+            self.voice_used = "Orpheus"
         if path is None:
             path = await self.tts_edge(text, EDGE_VOICE_CS if czech else EDGE_VOICE)
+            self.voice_used = "edge-tts"
         if path:
             self.cache[key] = path
             while len(self.cache) > CACHE_SIZE:
@@ -374,8 +391,10 @@ class Voice(commands.Cog, name="Voice"):
                                       headers={"Authorization": f"Bearer {API_KEY}"},
                                       timeout=aiohttp.ClientTimeout(total=20)) as r:
                 if r.status != 200:
-                    self.problem(f"Orpheus voice failed ({r.status}): {(await r.text())[:150]}")
-                    self.groq_cooldown = time.time() + (120 if r.status == 429 else 600)
+                    body = await r.text()
+                    self.problem(f"Orpheus voice failed ({r.status}): {body[:150]}")
+                    # terms not accepted won't fix itself in minutes: don't waste time on it every answer
+                    self.groq_cooldown = time.time() + (120 if r.status == 429 else 3600 if "terms" in body else 600)
                     return None
                 audio = await r.read()
         except Exception as e:
@@ -453,7 +472,9 @@ class Voice(commands.Cog, name="Voice"):
                 self.problem("ffmpeg isn't installed on the server, so Azi can't play audio")
                 return
             voice = get_setting(guild.id, "voice_voice", "hannah")
+            started = time.monotonic()
             path = await self.tts(text, voice if voice in VOICES else "hannah")
+            self.voice_secs = time.monotonic() - started
             if path is None:
                 continue
             await self.wait_encrypted(vc)
@@ -495,11 +516,13 @@ class Voice(commands.Cog, name="Voice"):
                         self.stt_cooldown[model] = time.time() + 120
                         continue
                     text = ((await r.json(content_type=None)).get("text") or "").strip()
+                    self.ears_used = model
             except Exception as e:
                 self.problem(f"Whisper request failed: {e}")
                 continue
             return "" if HALLUCINATIONS.match(text) else text
         text = await _ai.gemini_ears(self.http, wav)  # every Whisper model is out of free requests
+        self.ears_used = "Gemini"
         if text is None:
             self.problem("speech recognition is out of free requests (Whisper and the Gemini backup)")
             return ""
@@ -744,6 +767,8 @@ class Voice(commands.Cog, name="Voice"):
             rows.append(("People heard", str(len(vc.ssrc_user))))
             rows.append(("Receive errors", str(vc.recv_errors)))
         text = "\n".join(f"{k}: {v}" for k, v in rows)
+        if self.last_timing:
+            text += f"\n\nLast answer: {self.last_timing}"
         if self.last_problem:
             text += f"\n\nLast problem: {self.last_problem}"
         await ctx.send(embed=embed(text, title="voice check"))

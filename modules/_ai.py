@@ -42,6 +42,7 @@ BACKUP_MODELS = model_list(env("AI_BACKUP_MODELS", "BACKUP_MODELS", env("AI_BACK
 EARS_BACKUP_MODEL = env("AI_EARS_BACKUP_MODEL", "EARS_BACKUP_MODEL") or (BACKUP_MODELS[0] if BACKUP_MODELS
                                                                          else "gemini-flash-latest")
 
+LAST_MODEL = "-"  # which model gave the last answer (for timing logs)
 _cooldown: Dict[str, float] = {}  # "url|model" -> time it can be used again (free daily limits)
 
 
@@ -93,6 +94,8 @@ async def chat(http: aiohttp.ClientSession, messages: List[dict], tools: Optiona
                 continue
             if url == BACKUP_URL:
                 log.info("answered by the backup model %s", model)
+            global LAST_MODEL
+            LAST_MODEL = model.split("/")[-1]
             return data["choices"][0]["message"]
         except Exception:
             log.exception("AI request to %s failed", model)
