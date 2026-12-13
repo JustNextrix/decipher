@@ -535,7 +535,8 @@ class Voice(commands.Cog, name="Voice"):
         from modules.agent import PERSONA, TOOLS, Refused
         guild = member.guild
         system = (f"{PERSONA}\n\n{VOICE_RULES}\n\nRight now:\n{agent.server_context(guild)}\n"
-                  f"The call is in the voice channel {session.vc.channel.name}. "
+                  f"The call is in the voice channel {session.vc.channel.name} (channel ID {session.vc.channel.id}); "
+                  f"\"this channel\" or \"here\" means this voice channel. "
                   f"People in it: {', '.join(m.display_name for m in session.vc.channel.members if not m.bot)}.")
         messages = [{"role": "system", "content": system}]
         earlier = list(session.transcript)[:-1]

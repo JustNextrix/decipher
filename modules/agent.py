@@ -63,17 +63,28 @@ def tool(name: str, desc: str, props: dict, required: List[str]) -> dict:
 
 
 S = {"type": "string"}
+CH = {"type": "string", "description": "Channel ID (best), #mention or exact name. Use \"this\" for the channel "
+                                       "the person is talking in right now."}
+# "this channel", "here"... means the channel the request came from, never a guess by name
+HERE = re.compile(r"^(this|here|current|this one|the current one|tenhle|tento|tady|sem|tenhle kan[aá]l)"
+                  r"( (text |voice )?(channel|chat|vc|call|kan[aá]l))?$", re.I)
+# channels Azi will never delete for anyone, whoever asks: do it by hand in Discord if you really mean it
+PROTECTED_NAMES = re.compile(r"general|announcement|rules|welcome|pravidla|ozn[aá]men", re.I)
+PROTECTED_SETTINGS = ("log_channel_id", "welcome_channel_id", "rules_channel_id", "jail_channel_id",
+                      "ticket_panel_channel_id", "feedback_log_channel_id", "feedback_media_channel_id",
+                      "feedback_category_id")
 TOOLS = [
     tool("create_channel", "Create a text or voice channel, optionally inside a category.",
          {"name": S, "kind": {"type": "string", "enum": ["text", "voice"]}, "category": S, "topic": S,
           "private": {"type": "boolean", "description": "Only visible to staff/admins"}}, ["name"]),
     tool("create_category", "Create a category.", {"name": S, "private": {"type": "boolean"}}, ["name"]),
     tool("edit_channel", "Rename a channel, change its topic, move it to a category or set slowmode.",
-         {"channel": S, "new_name": S, "topic": S, "category": S, "slowmode_seconds": {"type": "integer"}}, ["channel"]),
+         {"channel": CH, "new_name": S, "topic": S, "category": S, "slowmode_seconds": {"type": "integer"}}, ["channel"]),
     tool("lock_channel", "Lock (nobody but staff can talk) or unlock a channel.",
-         {"channel": S, "locked": {"type": "boolean"}}, ["channel", "locked"]),
-    tool("delete_channel", "Delete a channel or category. The person must confirm with a button.",
-         {"channel": S}, ["channel"]),
+         {"channel": CH, "locked": {"type": "boolean"}}, ["channel", "locked"]),
+    tool("delete_channel", "Delete a channel or an empty category. The person must confirm with a button. "
+                           "Use the channel ID; for \"this channel\" pass \"this\".",
+         {"channel": CH}, ["channel"]),
     tool("create_role", "Create a role.", {"name": S, "color": {"type": "string", "description": "hex like #3a6ff8"},
                                            "hoist": {"type": "boolean"}, "mentionable": {"type": "boolean"}}, ["name"]),
     tool("edit_role", "Rename a role or change its color.", {"role": S, "new_name": S, "color": S}, ["role"]),
@@ -82,7 +93,7 @@ TOOLS = [
     tool("remove_role", "Take a role from a member.", {"member": S, "role": S}, ["member", "role"]),
     tool("timeout_member", "Time out a member for some minutes (0 removes the timeout).",
          {"member": S, "minutes": {"type": "integer"}, "reason": S}, ["member", "minutes"]),
-    tool("send_message", "Post a message in a channel as Azi.", {"channel": S, "text": S}, ["channel", "text"]),
+    tool("send_message", "Post a message in a channel as Azi.", {"channel": CH, "text": S}, ["channel", "text"]),
 ]
 
 
@@ -221,7 +232,8 @@ class Agent(commands.Cog, name="Agent"):
     async def run(self, message: discord.Message, text: str) -> Tuple[str, list]:
         guild, author = message.guild, message.author
         perms = author.guild_permissions
-        system = (f"{PERSONA}\n\nRight now:\n{self.server_context(guild)}\nYou are talking in #{message.channel.name}. "
+        system = (f"{PERSONA}\n\nRight now:\n{self.server_context(guild)}\nYou are talking in #{message.channel.name} "
+                  f"(channel ID {message.channel.id}); \"this channel\" or \"here\" means this one. "
                   f"The person asking is {author.display_name} (@{author.name}); "
                   f"their permissions: {', '.join(p for p, v in perms if v and p in ('administrator', 'manage_guild', 'manage_channels', 'manage_roles', 'moderate_members', 'manage_messages')) or 'none special'}.")
         history = await self.history(message)
@@ -260,8 +272,10 @@ class Agent(commands.Cog, name="Agent"):
         return "That took more steps than I'm allowed in one go. Try splitting it up.", confirms
 
     # ---------- finding things by name ----------
-    def find_channel(self, guild: discord.Guild, query: str, categories_only=False):
+    def find_channel(self, guild: discord.Guild, query: str, categories_only=False, current=None):
         q = (query or "").strip()
+        if current is not None and not categories_only and HERE.match(q.lstrip("#").strip()):
+            return current
         m = re.match(r"<#(\d+)>", q)
         if m or q.isdigit():
             ch = guild.get_channel(int(m.group(1) if m else q))
@@ -373,7 +387,7 @@ class Agent(commands.Cog, name="Agent"):
             return f"Created category {cat.name}"
 
         if name == "edit_channel":
-            ch = self.find_channel(guild, a["channel"])
+            ch = self.find_channel(guild, a["channel"], current=message.channel)
             kw = {}
             if a.get("new_name"):
                 kw["name"] = a["new_name"][:100]
@@ -390,7 +404,7 @@ class Agent(commands.Cog, name="Agent"):
             return f"Edited {ch.mention}: {', '.join(kw)}"
 
         if name == "lock_channel":
-            ch = self.find_channel(guild, a["channel"])
+            ch = self.find_channel(guild, a["channel"], current=message.channel)
             ow = ch.overwrites_for(guild.default_role)
             ow.send_messages = False if a.get("locked") else None
             if isinstance(ch, discord.VoiceChannel):
@@ -401,15 +415,20 @@ class Agent(commands.Cog, name="Agent"):
             return f"{state} {ch.mention}"
 
         if name == "delete_channel":
-            ch = self.find_channel(guild, a["channel"])
+            ch = self.find_channel(guild, a["channel"], current=message.channel)
+            reason = self.protected(guild, ch)
+            if reason:
+                raise Refused(f"{ch.name} is protected ({reason}); delete it by hand in Discord if you really mean it")
 
             async def action(ch=ch):
                 n = ch.name
                 await ch.delete(reason=why)
                 await self.audit(guild, author, f"deleted channel {n}")
                 return f"Deleted {n}."
-            confirms.append(("Delete", f"Delete **{discord.utils.escape_markdown(ch.name)}**? "
-                                       f"{author.mention}, press the button to confirm.", action))
+            where = f" in **{discord.utils.escape_markdown(ch.category.name)}**" if getattr(ch, "category", None) else ""
+            confirms.append(("Delete", f"Delete {ch.mention} (**{discord.utils.escape_markdown(ch.name)}**{where})? "
+                                       f"This can't be undone. {author.mention}, press Delete only if that's the "
+                                       f"right channel.", action))
             return f"Waiting for {author.display_name} to press the confirm button to delete {ch.name}"
 
         if name == "create_role":
@@ -471,13 +490,27 @@ class Agent(commands.Cog, name="Agent"):
 
         if name == "send_message":
             self.need(author, "manage_messages")
-            ch = self.find_channel(guild, a["channel"])
+            ch = self.find_channel(guild, a["channel"], current=message.channel)
             if not isinstance(ch, discord.TextChannel) or not ch.permissions_for(author).send_messages:
                 raise Refused(f"{author.display_name} can't post in that channel")
             await ch.send(a["text"][:2000], allowed_mentions=discord.AllowedMentions.none())
             return f"Posted in {ch.mention}"
 
         return f"Unknown tool {name}"
+
+    @staticmethod
+    def protected(guild: discord.Guild, ch) -> Optional[str]:
+        """Why a channel must not be deleted through Azi, or None."""
+        if ch in (guild.system_channel, guild.rules_channel, guild.public_updates_channel,
+                  getattr(guild, "safety_alerts_channel", None), guild.afk_channel):
+            return "it's one of the server's own channels"
+        if any(get_setting(guild.id, key) == ch.id for key in PROTECTED_SETTINGS):
+            return "it's set up in Azi's dashboard"
+        if PROTECTED_NAMES.search(ch.name):
+            return "important channel name"
+        if isinstance(ch, discord.CategoryChannel) and ch.channels:
+            return "the category still has channels in it"
+        return None
 
     @staticmethod
     def colour(value: Optional[str]) -> discord.Colour:
