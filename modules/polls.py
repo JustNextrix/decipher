@@ -16,6 +16,11 @@ from discord.ext import commands, tasks
 from modules._db import db, now
 from modules._util import COLOR, embed
 
+try:
+    import emoji as emoji_lib  # knows every emoji, :shortcodes: and keycaps like 1️⃣
+except ImportError:
+    emoji_lib = None
+
 log = logging.getLogger("polls")
 
 db.executescript("""
@@ -62,9 +67,18 @@ def parse_options(text: str, guild: discord.Guild) -> Tuple[List[dict], Optional
         elif NAMED.match(line):
             name = NAMED.match(line).group(1)
             e = discord.utils.get(guild.emojis, name=name)
-            if e is None:
-                return [], f"There's no custom emoji called :{name}: on this server."
-            emoji, label = str(e), line[NAMED.match(line).end():].strip()
+            if e is not None:  # the server's custom emoji
+                emoji = str(e)
+            else:  # a normal emoji written like in Discord, :tada: :thumbsup:
+                emoji = emoji_lib.emojize(f":{name}:", language="alias") if emoji_lib else f":{name}:"
+                if emoji == f":{name}:":
+                    return [], f":{name}: isn't an emoji I know, and there's no custom emoji with that name here."
+            label = line[NAMED.match(line).end():].strip()
+        elif emoji_lib is not None:
+            found = emoji_lib.emoji_list(line)
+            if not found or found[0]["match_start"] != 0:
+                return [], f"Line \"{line[:40]}\" has to start with an emoji."
+            emoji, label = found[0]["emoji"], line[found[0]["match_end"]:].strip()
         else:
             emoji, _, label = line.partition(" ")
             if not emoji or emoji[0].isascii():
