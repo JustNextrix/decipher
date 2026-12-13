@@ -49,6 +49,14 @@ def has_backup() -> bool:
     return bool(BACKUP_URL and BACKUP_KEY and BACKUP_MODELS)
 
 
+def no_thinking(model: str, payload: dict) -> None:
+    """Hidden "thinking" makes replies slow and eats the free token budget; chat and voice don't need it."""
+    if "gpt-oss" in model:
+        payload["reasoning_effort"] = "low"
+    elif "gemini" in model or "qwen" in model:
+        payload["reasoning_effort"] = "none"
+
+
 async def _post(http: aiohttp.ClientSession, url: str, key: str, payload: dict):
     async with http.post(f"{url}/chat/completions", json=payload, headers={"Authorization": f"Bearer {key}"},
                          timeout=aiohttp.ClientTimeout(total=60)) as r:
@@ -69,8 +77,12 @@ async def chat(http: aiohttp.ClientSession, messages: List[dict], tools: Optiona
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
+        no_thinking(model, payload)
         try:
             status, data = await _post(http, url, key, payload)
+            if status == 400 and "reasoning" in str(data).lower() and "reasoning_effort" in payload:
+                payload.pop("reasoning_effort")  # this model doesn't take it, try without
+                status, data = await _post(http, url, key, payload)
             if status == 429:
                 _cooldown[slot] = time.time() + 300
                 log.warning("%s is rate-limited, trying the next model", model)
