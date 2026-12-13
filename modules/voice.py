@@ -25,7 +25,7 @@ from typing import Deque, Dict, List, Optional
 
 import aiohttp
 import discord
-from discord.ext import commands
+from discord.ext import commands, tasks
 
 from modules import _ai
 from modules._db import get_setting
@@ -56,6 +56,8 @@ EDGE_VOICE_CS = os.getenv("VOICE_EDGE_VOICE_CS", "cs-CZ-VlastaNeural")
 LEAVE_AFTER = 5          # seconds alone before Azi leaves the call
 CACHE_SIZE = 64          # "Kuba joined" is said a lot, no need to pay for it every time
 NAME_JUNK = re.compile(r"[^\w\s'.-]", re.UNICODE)
+# join-to-create lobbies: people get moved out of these instantly, so Azi never sits in one
+LOBBY = re.compile(r"lobby|join.?to.?create|create.?(a.?)?(vc|voice|channel|room)|\+\s*(new|create)|vytvo[řr]", re.I)
 
 # listening
 SILENCE_SECS = 0.8       # pause that ends a sentence
@@ -257,12 +259,15 @@ class Voice(commands.Cog, name="Voice"):
         self.groq_cooldown = 0.0
         self.stt_cooldown: Dict[str, float] = {}
         self.last_problem = ""
+        self.locks: Dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
         self.http: Optional[aiohttp.ClientSession] = None
 
     async def cog_load(self):
         self.http = aiohttp.ClientSession()
+        self.follow_loop.start()
 
     async def cog_unload(self):
+        self.follow_loop.cancel()
         for t in list(self.players.values()) + list(self.leave_tasks.values()):
             t.cancel()
         for s in self.sessions.values():
@@ -295,8 +300,17 @@ class Voice(commands.Cog, name="Voice"):
 
     @staticmethod
     def watched(channel) -> bool:
+        """Channels Azi goes to: the ones picked in the dashboard, or every channel except join-to-create lobbies."""
+        if channel is None or not isinstance(channel, (discord.VoiceChannel, discord.StageChannel)):
+            return False
         ids = get_setting(channel.guild.id, "voice_channel_ids", []) or []
-        return not ids or channel.id in ids
+        if ids:
+            return channel.id in ids
+        return not LOBBY.search(channel.name) and channel != channel.guild.afk_channel
+
+    def best_channel(self, guild: discord.Guild):
+        busy = [c for c in guild.voice_channels if humans(c) and self.watched(c)]
+        return max(busy, key=humans) if busy else None
 
     # ---------- text to speech ----------
     async def tts(self, text: str, voice: str) -> Optional[str]:
@@ -541,11 +555,33 @@ class Voice(commands.Cog, name="Voice"):
         if vc is None or not vc.is_connected() or humans(vc.channel):
             return
         # someone else still in a call Azi watches? go there instead of leaving
-        busy = [c for c in guild.voice_channels if c != vc.channel and humans(c) and self.watched(c)]
-        if busy and self.enabled(guild):
-            await self.connect_to(max(busy, key=humans))
+        target = self.best_channel(guild)
+        if target and self.enabled(guild):
+            async with self.locks[guild.id]:
+                await self.connect_to(target)
             return
         await self.disconnect(guild)
+
+    @tasks.loop(seconds=8)
+    async def follow_loop(self):
+        """Safety net: if Azi ends up alone (people got moved, a join was missed), she goes where people are."""
+        for vc in list(self.bot.voice_clients):
+            guild = vc.guild
+            if not vc.is_connected() or self.locks[guild.id].locked() or humans(vc.channel):
+                continue
+            if not self.enabled(guild):
+                await self.disconnect(guild)
+                continue
+            target = self.best_channel(guild)
+            if target:
+                async with self.locks[guild.id]:
+                    await self.connect_to(target)
+            elif not (self.leave_tasks.get(guild.id) and not self.leave_tasks[guild.id].done()):
+                self.schedule_leave_check(guild)
+
+    @follow_loop.before_loop
+    async def before_follow(self):
+        await self.bot.wait_until_ready()
 
     @commands.Cog.listener()
     async def on_voice_state_update(self, member: discord.Member, before: discord.VoiceState,
@@ -564,13 +600,21 @@ class Voice(commands.Cog, name="Voice"):
 
         joined, left = after.channel, before.channel
         if joined is not None and self.watched(joined):
-            here = vc is not None and vc.is_connected() and vc.channel == joined
-            if not here and (vc is None or not vc.is_connected() or humans(vc.channel) == 0):
-                vc = await self.connect_to(joined)
-                here = vc is not None
-                if here:
-                    await asyncio.sleep(1)  # let the connection settle before talking
-            if here and get_setting(guild.id, "voice_announce_joins", True):
+            async with self.locks[guild.id]:  # one join/move at a time, events arrive faster than connecting
+                vc = guild.voice_client
+                if vc is None or not vc.is_connected() or humans(vc.channel) == 0 or vc.channel == joined:
+                    if vc is None or not vc.is_connected() or vc.channel != joined:
+                        vc = await self.connect_to(joined)
+                        if vc is not None:
+                            await asyncio.sleep(1)  # let the connection settle before talking
+                    # they may have been moved meanwhile (join-to-create): follow them
+                    now_in = member.voice.channel if member.voice else None
+                    if vc is not None and now_in is not None and now_in != vc.channel and self.watched(now_in) \
+                            and humans(vc.channel) == 0:
+                        vc = await self.connect_to(now_in)
+            vc = guild.voice_client
+            if vc is not None and vc.is_connected() and member.voice and member.voice.channel == vc.channel \
+                    and get_setting(guild.id, "voice_announce_joins", True):
                 self.speak(guild, f"{spoken_name(member)} joined")
 
         if left is not None and vc is not None and vc.is_connected() and vc.channel == left:
