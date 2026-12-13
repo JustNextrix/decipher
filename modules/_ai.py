@@ -6,6 +6,7 @@ import base64
 import logging
 import os
 import pathlib
+import re
 import time
 from typing import Dict, List, Optional
 
@@ -21,6 +22,21 @@ USERBOT_ENV: Dict[str, str] = {k: v for k, v in (dotenv_values(_ub_path) if _ub_
 
 def env(own: str, userbot: str, default: str = "") -> str:
     return os.getenv(own) or USERBOT_ENV.get(userbot) or default
+
+
+CZECH_LETTERS = re.compile(r"[ěščřžýůťďň]", re.I)  # letters English never has (not á/é/í, those show up in names)
+CZECH_WORDS = re.compile(r"\b(je|jsi|jsem|co|jak|proč|kde|kdy|ahoj|čau|cau|prosím|prosim|díky|diky|děkuju|dekuju|ano|"
+                         r"jo|ne|není|neni|můžeš|muzes|udělej|udelej|kolik|tady|tenhle|tohle|mi|mě|me|se|si|na|"
+                         r"já|ja|ty|vy|my|to|ten|ta|a|ale|nebo|už|uz|ještě|jeste|taky|fakt|hele|vole|kámo|kamo)\b", re.I)
+ENGLISH_WORDS = re.compile(r"\b(the|you|is|are|what|how|why|can|could|please|hey|hi|and|it|this|that|do|does|"
+                           r"i|my|me|we|your|time|make|create|tell|delete|channel)\b", re.I)
+
+
+def language_of(text: str) -> str:
+    """'Czech' or 'English' for a short message, so replies don't drift into the other language."""
+    cz = len(CZECH_LETTERS.findall(text)) * 2 + len(CZECH_WORDS.findall(text))
+    en = len(ENGLISH_WORDS.findall(text))
+    return "Czech" if cz > en else "English"
 
 
 def model_list(value: str) -> List[str]:

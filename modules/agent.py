@@ -240,6 +240,9 @@ class Agent(commands.Cog, name="Agent"):
         messages = [{"role": "system", "content": system}]
         if history:
             messages.append({"role": "system", "content": "Recent chat in this channel:\n" + history})
+        lang = _ai.language_of(text)
+        messages.append({"role": "system", "content": f"{author.display_name} wrote in {lang}. Answer ONLY in "
+                                                      f"{lang}, even if the chat above is in another language."})
         messages.append({"role": "user", "content": f"{author.display_name}: {text}"})
         confirms: list = []
         for _ in range(MAX_ROUNDS):

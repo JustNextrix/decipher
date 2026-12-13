@@ -361,7 +361,7 @@ class Voice(commands.Cog, name="Voice"):
 
     # ---------- text to speech ----------
     async def tts(self, text: str, voice: str) -> Optional[str]:
-        czech = bool(CZECH.search(text))
+        czech = _ai.language_of(text) == "Czech"  # one Czech name in an English sentence stays English
         key = (text.lower(), voice)
         if key in self.cache and os.path.exists(self.cache[key]):
             self.cache.move_to_end(key)
@@ -542,6 +542,10 @@ class Voice(commands.Cog, name="Voice"):
         earlier = list(session.transcript)[:-1]
         if earlier:
             messages.append({"role": "system", "content": "What was said in the call so far:\n" + "\n".join(earlier)})
+        lang = _ai.language_of(text)
+        messages.append({"role": "system", "content": f"{member.display_name} just spoke {lang}. Answer ONLY in "
+                                                      f"{lang}, even if earlier lines of the call were in another "
+                                                      f"language."})
         messages.append({"role": "user", "content": f"{member.display_name}: {text}"})
         fake = SimpleNamespace(guild=guild, author=member, channel=session.vc.channel)
         confirms: list = []
