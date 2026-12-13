@@ -1,4 +1,6 @@
 discord.py[voice]>=2.7
+# 0.2 needs prepare/execute_transition calls discord.py 2.7 doesn't make: encryption never gets ready = nobody hears Azi
+davey>=0.1.7,<0.2
 python-dotenv>=1.0
 aiohttp>=3.9
 edge-tts>=6.1
