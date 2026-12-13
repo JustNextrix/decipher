@@ -668,13 +668,15 @@ class Voice(commands.Cog, name="Voice"):
         await self.disconnect(ctx.guild)
         await ctx.send(embed=embed("Left the call."))
 
-    @commands.command(name="say", help="Azi says something out loud in the call", usage="<text>")
+    @commands.command(name="say", help="Azi says something out loud in the call you're in with her", usage="<text>")
     @commands.guild_only()
-    @commands.has_permissions(move_members=True)
     async def say_cmd(self, ctx: commands.Context, *, text: str):
         vc = ctx.guild.voice_client
         if vc is None or not vc.is_connected():
             return await ctx.send(embed=embed(f"I'm not in a call. Use `{ctx.clean_prefix}join` first."))
+        in_call = ctx.author.voice is not None and ctx.author.voice.channel == vc.channel
+        if not (in_call or ctx.author.guild_permissions.move_members or await self.bot.is_owner(ctx.author)):
+            return await ctx.send(embed=embed("Join my call first, then I'll say it."))
         self.speak(ctx.guild, text[:300])
         await ctx.message.add_reaction("\N{SPEAKER WITH THREE SOUND WAVES}")
 
