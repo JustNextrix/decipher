@@ -56,7 +56,7 @@ EDGE_VOICE_CS = os.getenv("VOICE_EDGE_VOICE_CS", "cs-CZ-VlastaNeural")
 LEAVE_AFTER = 5          # seconds alone before Azi leaves the call
 CACHE_SIZE = 64          # "Kuba joined" is said a lot, no need to pay for it every time
 NAME_JUNK = re.compile(r"[^\w\s'.-]", re.UNICODE)
-# join-to-create lobbies: people get moved out of these instantly, so Azi never sits in one
+# join-to-create lobbies: if people get moved out of one right away, Azi follows them instead of staying
 LOBBY = re.compile(r"lobby|join.?to.?create|create.?(a.?)?(vc|voice|channel|room)|\+\s*(new|create)|vytvo[řr]", re.I)
 
 # listening
@@ -300,13 +300,30 @@ class Voice(commands.Cog, name="Voice"):
 
     @staticmethod
     def watched(channel) -> bool:
-        """Channels Azi goes to: the ones picked in the dashboard, or every channel except join-to-create lobbies."""
+        """Channels Azi goes to: the ones picked in the dashboard, or every channel except the AFK one."""
         if channel is None or not isinstance(channel, (discord.VoiceChannel, discord.StageChannel)):
             return False
         ids = get_setting(channel.guild.id, "voice_channel_ids", []) or []
         if ids:
             return channel.id in ids
-        return not LOBBY.search(channel.name) and channel != channel.guild.afk_channel
+        return channel != channel.guild.afk_channel
+
+    @staticmethod
+    def maybe_lobby(channel) -> bool:
+        return bool(LOBBY.search(channel.name)) and channel.id not in (
+            get_setting(channel.guild.id, "voice_channel_ids", []) or [])
+
+    async def wait_encrypted(self, vc, timeout: float = 10) -> bool:
+        """Calls are end-to-end encrypted (DAVE): audio sent before the key exchange is done gets dropped
+        by everyone's app, so wait for it."""
+        conn = getattr(vc, "_connection", None)
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            if conn is None or getattr(conn, "can_encrypt", True) or not getattr(conn, "dave_protocol_version", 0):
+                return True
+            await asyncio.sleep(0.2)
+        self.problem("the call's encryption (DAVE) wasn't ready after 10s, so people may not hear Azi")
+        return False
 
     def best_channel(self, guild: discord.Guild):
         busy = [c for c in guild.voice_channels if humans(c) and self.watched(c)]
@@ -401,6 +418,9 @@ class Voice(commands.Cog, name="Voice"):
             path = await self.tts(text, voice if voice in VOICES else "hannah")
             if path is None:
                 continue
+            await self.wait_encrypted(vc)
+            if not vc.is_connected():
+                return
             done = asyncio.Event()
             try:
                 vc.play(discord.FFmpegPCMAudio(path),
@@ -599,6 +619,10 @@ class Voice(commands.Cog, name="Voice"):
             return
 
         joined, left = after.channel, before.channel
+        if joined is not None and self.watched(joined) and self.maybe_lobby(joined):
+            await asyncio.sleep(3)  # a join-to-create bot would move them out by now
+            if not member.voice or member.voice.channel != joined:
+                joined = None  # they were moved; the move itself is a new event that brings Azi along
         if joined is not None and self.watched(joined):
             async with self.locks[guild.id]:  # one join/move at a time, events arrive faster than connecting
                 vc = guild.voice_client
@@ -664,6 +688,8 @@ class Voice(commands.Cog, name="Voice"):
             ("Voice on in dashboard", ok if self.enabled(ctx.guild) else bad),
             ("Talking with people on", ok if self.assistant_on(ctx.guild) else "no"),
             ("In a call", vc.channel.mention if vc and vc.is_connected() else "no"),
+            ("Call encryption ready", (ok if getattr(vc._connection, "can_encrypt", False) else bad)
+             if vc and vc.is_connected() else "-"),
             ("Listening", ok if session else "no"),
             ("ffmpeg installed", ok if shutil.which("ffmpeg") else bad),
             ("Opus library", ok if discord.opus.is_loaded() or discord.opus._load_default() else bad),
