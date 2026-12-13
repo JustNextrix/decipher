@@ -1,7 +1,8 @@
-"""Shared AI settings for Azi: the same Groq key and models the userbot uses.
+"""Shared AI settings for Azi: the same Groq key, models and Gemini backup the userbot uses.
 
-Keys come from Azi's own .env first (AI_API_KEY, AI_BASE_URL, AI_MODEL, AI_FALLBACKS),
-otherwise from userbot/.env (LLM_API_KEY, LLM_BASE_URL, LLM_MODEL, LLM_FALLBACKS)."""
+Keys come from Azi's own .env first (AI_API_KEY, AI_BASE_URL, AI_MODEL, AI_FALLBACKS, AI_BACKUP_*),
+otherwise from userbot/.env (LLM_API_KEY, LLM_BASE_URL, LLM_MODEL, LLM_FALLBACKS, BACKUP_*)."""
+import base64
 import logging
 import os
 import pathlib
@@ -22,42 +23,101 @@ def env(own: str, userbot: str, default: str = "") -> str:
     return os.getenv(own) or USERBOT_ENV.get(userbot) or default
 
 
+def model_list(value: str) -> List[str]:
+    return [m.strip() for m in value.split(",") if m.strip()]
+
+
 API_KEY = env("AI_API_KEY", "LLM_API_KEY")
 API_URL = env("AI_BASE_URL", "LLM_BASE_URL", "https://api.groq.com/openai/v1").rstrip("/")
 MODEL = env("AI_MODEL", "LLM_MODEL", "moonshotai/kimi-k2-instruct-0905")
-FALLBACKS = [m for m in env("AI_FALLBACKS", "LLM_FALLBACKS",
-                            "llama-3.3-70b-versatile,openai/gpt-oss-120b").replace(" ", "").split(",") if m]
+FALLBACKS = model_list(env("AI_FALLBACKS", "LLM_FALLBACKS", "llama-3.3-70b-versatile,openai/gpt-oss-120b"))
 MODELS = [MODEL] + [m for m in FALLBACKS if m != MODEL]
-_cooldown: Dict[str, float] = {}  # model -> time it can be used again (free daily limits)
+# small and fast, for yes/no checks
+FAST_MODELS = model_list(env("AI_FAST_MODEL", "_", "llama-3.1-8b-instant")) + MODELS
+
+# backup provider (Gemini's OpenAI-compatible API) for when every Groq model is out of free requests
+BACKUP_URL = env("AI_BACKUP_BASE_URL", "BACKUP_BASE_URL").rstrip("/")
+BACKUP_KEY = env("AI_BACKUP_API_KEY", "BACKUP_API_KEY")
+BACKUP_MODELS = model_list(env("AI_BACKUP_MODELS", "BACKUP_MODELS", env("AI_BACKUP_MODEL", "BACKUP_MODEL")))
+EARS_BACKUP_MODEL = env("AI_EARS_BACKUP_MODEL", "EARS_BACKUP_MODEL") or (BACKUP_MODELS[0] if BACKUP_MODELS
+                                                                         else "gemini-flash-latest")
+
+_cooldown: Dict[str, float] = {}  # "url|model" -> time it can be used again (free daily limits)
+
+
+def has_backup() -> bool:
+    return bool(BACKUP_URL and BACKUP_KEY and BACKUP_MODELS)
+
+
+async def _post(http: aiohttp.ClientSession, url: str, key: str, payload: dict):
+    async with http.post(f"{url}/chat/completions", json=payload, headers={"Authorization": f"Bearer {key}"},
+                         timeout=aiohttp.ClientTimeout(total=60)) as r:
+        return r.status, await r.json(content_type=None)
 
 
 async def chat(http: aiohttp.ClientSession, messages: List[dict], tools: Optional[List[dict]] = None,
-               temperature: float = 0.6) -> Optional[dict]:
-    """One chat completion, trying the backup models when one is rate-limited. Returns the message dict."""
-    if not API_KEY:
-        return None
-    for model in MODELS:
-        if _cooldown.get(model, 0) > time.time():
+               temperature: float = 0.6, max_tokens: int = 900, models: Optional[List[str]] = None) -> Optional[dict]:
+    """One chat completion. Tries the Groq models in order, then the Gemini backup. Returns the message dict."""
+    chain = [(API_URL, API_KEY, m) for m in (models or MODELS)] if API_KEY else []
+    if has_backup():
+        chain += [(BACKUP_URL, BACKUP_KEY, m) for m in BACKUP_MODELS]
+    for url, key, model in chain:
+        slot = f"{url}|{model}"
+        if _cooldown.get(slot, 0) > time.time():
             continue
-        payload = {"model": model, "messages": messages, "temperature": temperature, "max_tokens": 900}
+        payload = {"model": model, "messages": messages, "temperature": temperature, "max_tokens": max_tokens}
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
         try:
-            async with http.post(f"{API_URL}/chat/completions", json=payload,
-                                 headers={"Authorization": f"Bearer {API_KEY}"},
-                                 timeout=aiohttp.ClientTimeout(total=60)) as r:
-                data = await r.json(content_type=None)
-                if r.status == 429:
-                    _cooldown[model] = time.time() + 300
-                    log.warning("%s is rate-limited, trying the next model", model)
-                    continue
-                if r.status != 200:
-                    log.warning("%s failed (%s): %s", model, r.status, str(data)[:300])
-                    _cooldown[model] = time.time() + 60
-                    continue
-                return data["choices"][0]["message"]
+            status, data = await _post(http, url, key, payload)
+            if status == 429:
+                _cooldown[slot] = time.time() + 300
+                log.warning("%s is rate-limited, trying the next model", model)
+                continue
+            if status != 200:
+                log.warning("%s failed (%s): %s", model, status, str(data)[:300])
+                _cooldown[slot] = time.time() + 60
+                continue
+            if url == BACKUP_URL:
+                log.info("answered by the backup model %s", model)
+            return data["choices"][0]["message"]
         except Exception:
             log.exception("AI request to %s failed", model)
-            _cooldown[model] = time.time() + 60
+            _cooldown[slot] = time.time() + 60
     return None
+
+
+async def gemini_ears(http: aiohttp.ClientSession, wav: bytes) -> Optional[str]:
+    """Backup speech-to-text through Gemini, for when every Whisper model is out of free requests."""
+    if not (BACKUP_URL and BACKUP_KEY):
+        return None
+    slot = f"{BACKUP_URL}|ears"
+    if _cooldown.get(slot, 0) > time.time():
+        return None
+    payload = {
+        "model": EARS_BACKUP_MODEL,
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "Transcribe this audio exactly as spoken (it may be Czech or English). The name "
+                                     "Azi may appear. Reply with only the transcript. If there's no speech, reply "
+                                     "with nothing."},
+            {"type": "input_audio", "input_audio": {"data": base64.b64encode(wav).decode(), "format": "wav"}},
+        ]}],
+        "temperature": 0,
+        "reasoning_effort": "none",
+    }
+    try:
+        status, data = await _post(http, BACKUP_URL, BACKUP_KEY, payload)
+        if status == 400 and "reasoning" in str(data).lower():  # older models don't know reasoning_effort
+            payload.pop("reasoning_effort")
+            status, data = await _post(http, BACKUP_URL, BACKUP_KEY, payload)
+        if status != 200:
+            log.warning("Gemini ears failed (%s): %s", status, str(data)[:200])
+            _cooldown[slot] = time.time() + (120 if status == 429 else 300)
+            return None
+        log.info("transcribed with the Gemini backup")
+        return (data["choices"][0]["message"].get("content") or "").strip()
+    except Exception:
+        log.exception("Gemini ears request failed")
+        _cooldown[slot] = time.time() + 120
+        return None

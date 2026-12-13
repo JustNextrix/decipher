@@ -64,7 +64,8 @@ SILENCE_SECS = 0.8       # pause that ends a sentence
 MIN_SPEECH_SECS = 0.5
 MAX_SPEECH_SECS = 15
 FOLLOWUP_SECS = 10       # after Azi spoke, people can answer without saying her name...
-FOLLOWUP_MAX = 2         # ...for this many sentences
+FOLLOWUP_MAX = 2         # ...for this many sentences (a quick AI check decides if they're really for her)
+STOP = re.compile(r"\b(stop|shut up|be quiet|enough|quiet|ticho|dost|přestaň|prestan|drž hubu|zmlkni|nech toho|stačí)\b", re.I)
 BYTES_PER_SEC = 48000 * 2 * 2  # decoded Opus: 48 kHz, stereo, 16-bit
 WAKE = re.compile(r"\b(azi|azzi|azzy|azie|azy|ozzy|ozzie|ozi|ázi|azí|aziho|azino|azine)\b", re.I)
 # how Whisper mishears "Azi" - only counts as her name when it's the first word ("Jose, are you here?")
@@ -196,6 +197,7 @@ class CallSession:
         self.lock = threading.Lock()
         self.buffers: Dict[int, bytearray] = defaultdict(bytearray)
         self.last_packet: Dict[int, float] = {}
+        self.talking_to = 0  # who Azi answered last: only they get follow-ups without her name
         self.transcript: Deque[str] = deque(maxlen=16)
         self.spoke_at = 0.0
         self.followups = 0
@@ -230,11 +232,22 @@ class CallSession:
         name = member.display_name if member else "someone"
         self.transcript.append(f"{name}: {text}")
         log.info("heard %s: %s", name, text)
-        called = bool(WAKE.search(text) or WAKE_START.search(text))
-        followup = (time.monotonic() - self.spoke_at < FOLLOWUP_SECS and self.followups < FOLLOWUP_MAX)
-        if not (called or followup) or member is None or self.busy:
+        named = bool(WAKE.search(text))
+        if STOP.search(text) and named:  # "Azi, stop" - a plain "stop" is usually meant for someone else
+            self.cog.hush(self.guild)
+            self.spoke_at = 0.0  # no follow-ups after "stop"
+            log.info("told to stop by %s", name)
             return
-        self.followups = 0 if called else self.followups + 1
+        followup = (uid == self.talking_to and time.monotonic() - self.spoke_at < FOLLOWUP_SECS
+                    and self.followups < FOLLOWUP_MAX)
+        maybe = bool(WAKE_START.search(text)) or followup
+        if member is None or self.busy or not (named or maybe):
+            return
+        if not named and not await self.cog.meant_for_azi(self, text):
+            log.info("not for Azi: %s", text)
+            return
+        self.followups = 0 if named else self.followups + 1
+        self.talking_to = uid
         self.busy = True
         try:
             reply = await self.cog.answer(self, member, text)
@@ -397,6 +410,28 @@ class Voice(commands.Cog, name="Voice"):
         if task is None or task.done():
             self.players[guild.id] = asyncio.create_task(self.player(guild))
 
+    def hush(self, guild: discord.Guild):
+        """Stops what Azi is saying and forgets what she was about to say."""
+        q = self.queues.get(guild.id)
+        while q is not None and not q.empty():
+            q.get_nowait()
+        vc = guild.voice_client
+        if vc is not None and vc.is_playing():
+            vc.stop()
+
+    async def meant_for_azi(self, session: "CallSession", text: str) -> bool:
+        """A quick, cheap AI check: is this sentence actually said to Azi?"""
+        lines = "\n".join(list(session.transcript)[-8:])
+        messages = [
+            {"role": "system", "content": "You read a transcript of a Discord voice call. Azi is an AI assistant in the "
+                                          "call; the transcript comes from speech recognition, so her name may be "
+                                          "misheard (Jose, Ozzy, Hazy...). Answer only yes or no: is the LAST line "
+                                          "spoken to Azi and does it expect her to answer?"},
+            {"role": "user", "content": lines},
+        ]
+        msg = await _ai.chat(self.http, messages, temperature=0, max_tokens=3, models=_ai.FAST_MODELS)
+        return bool(msg and (msg.get("content") or "").strip().lower().startswith("y"))
+
     async def speak_now(self, guild: discord.Guild, text: str):
         """Says something and waits until it's done (answers in a conversation)."""
         self.speak(guild, text)
@@ -438,10 +473,8 @@ class Voice(commands.Cog, name="Voice"):
 
     # ---------- listening ----------
     async def transcribe(self, pcm: bytes) -> str:
-        if not API_KEY:
-            return ""
         wav = to_wav16k(pcm)
-        for model in STT_MODELS:
+        for model in (STT_MODELS if API_KEY else []):
             if self.stt_cooldown.get(model, 0) > time.time():
                 continue
             form = aiohttp.FormData()
@@ -466,7 +499,11 @@ class Voice(commands.Cog, name="Voice"):
                 self.problem(f"Whisper request failed: {e}")
                 continue
             return "" if HALLUCINATIONS.match(text) else text
-        return ""
+        text = await _ai.gemini_ears(self.http, wav)  # every Whisper model is out of free requests
+        if text is None:
+            self.problem("speech recognition is out of free requests (Whisper and the Gemini backup)")
+            return ""
+        return "" if HALLUCINATIONS.match(text) else text
 
     async def answer(self, session: CallSession, member: discord.Member, text: str) -> str:
         agent = self.bot.get_cog("Agent")
@@ -485,7 +522,7 @@ class Voice(commands.Cog, name="Voice"):
         fake = SimpleNamespace(guild=guild, author=member, channel=session.vc.channel)
         confirms: list = []
         for _ in range(4):
-            msg = await _ai.chat(self.http, messages, TOOLS, temperature=0.7)
+            msg = await _ai.chat(self.http, messages, TOOLS, temperature=0.7, max_tokens=200)
             if msg is None:
                 return "Sorry, my brain is out of free requests for a few minutes."
             calls = msg.get("tool_calls") or []
@@ -519,7 +556,7 @@ class Voice(commands.Cog, name="Voice"):
         vc = guild.voice_client
         if not isinstance(vc, AziVoiceClient) or not vc.is_connected() or guild.id in self.sessions:
             return
-        if not self.assistant_on(guild) or not API_KEY or nacl is None:
+        if not self.assistant_on(guild) or not (API_KEY or _ai.has_backup()) or nacl is None:
             return
         session = CallSession(self, vc)
         self.sessions[guild.id] = session
@@ -700,6 +737,7 @@ class Voice(commands.Cog, name="Voice"):
             ("Opus library", ok if discord.opus.is_loaded() or discord.opus._load_default() else bad),
             ("PyNaCl / davey", f"{ok if nacl else bad} / {ok if davey else bad}"),
             ("AI key", ok if API_KEY else bad),
+            ("Gemini backup", ok if _ai.has_backup() else "no"),
             ("edge-tts backup", ok if edge_tts else "no"),
         ]
         if isinstance(vc, AziVoiceClient) and session:
