@@ -66,11 +66,14 @@ MAX_SPEECH_SECS = 15
 FOLLOWUP_SECS = 10       # after Azi spoke, people can answer without saying her name...
 FOLLOWUP_MAX = 2         # ...for this many sentences
 BYTES_PER_SEC = 48000 * 2 * 2  # decoded Opus: 48 kHz, stereo, 16-bit
-WAKE = re.compile(r"\b(azi|azzi|azie|azy|ozzy|ozi|ázi|azí|aziho|azino|azine)\b", re.I)
+WAKE = re.compile(r"\b(azi|azzi|azzy|azie|azy|ozzy|ozzie|ozi|ázi|azí|aziho|azino|azine)\b", re.I)
+# how Whisper mishears "Azi" - only counts as her name when it's the first word ("Jose, are you here?")
+WAKE_START = re.compile(r"^\W*(hey\s+|hej\s+|ahoj\s+)?(jose|josé|josie|hazy|aussie|ossie|osie|asie|ozie|azzie|a\.?z\.?)\b", re.I)
+WHISPER_HINT = "Azi is the name of a Discord bot. Hey Azi, are you here? Ahoj Azi."
 CZECH = re.compile(r"[ěščřžýáíéůúťďň]", re.I)
 HALLUCINATIONS = re.compile(
     r"^(thank you\.?|thanks for watching!?|you|bye\.?|\.+|titulky vytvořil.*|děkuji\.?|subtitles by.*|"
-    r"♪+|\[.*\]|okay\.?|azi\.?)$", re.I)
+    r"♪+|\[.*\]|okay\.?|azi\.?|azi is the name of a discord bot.*|hey azi, are you here\??)$", re.I)
 VOICE_RULES = """You are in a Discord voice call right now and everything you say is spoken out loud.
 - Answer in one to three short spoken sentences. No markdown, no lists, no code, no links, no emojis.
 - People's words come from speech recognition and can be slightly wrong; guess what they meant.
@@ -227,7 +230,7 @@ class CallSession:
         name = member.display_name if member else "someone"
         self.transcript.append(f"{name}: {text}")
         log.info("heard %s: %s", name, text)
-        called = bool(WAKE.search(text))
+        called = bool(WAKE.search(text) or WAKE_START.search(text))
         followup = (time.monotonic() - self.spoke_at < FOLLOWUP_SECS and self.followups < FOLLOWUP_MAX)
         if not (called or followup) or member is None or self.busy:
             return
@@ -446,7 +449,7 @@ class Voice(commands.Cog, name="Voice"):
             form.add_field("model", model)
             form.add_field("response_format", "json")
             form.add_field("temperature", "0")
-            form.add_field("prompt", "Azi")  # so Whisper spells her name right
+            form.add_field("prompt", WHISPER_HINT)  # so Whisper spells her name right
             try:
                 async with self.http.post(f"{API_URL}/audio/transcriptions", data=form,
                                           headers={"Authorization": f"Bearer {API_KEY}"},
