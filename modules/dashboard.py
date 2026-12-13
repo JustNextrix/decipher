@@ -5,6 +5,7 @@ Admins can also grant whole sections to extra roles on the Access page. Configur
 DASHBOARD_URL=https://dash.example.com, DISCORD_CLIENT_SECRET=..., DASHBOARD_PORT=8080."""
 import asyncio
 import html
+import io
 import re
 import json
 import logging
@@ -56,6 +57,7 @@ SECTIONS = [
     ("jail", "Jail", "moderate_members", "Jail role and channel"),
     ("tickets", "Tickets", "moderate_members", "Ticket category, panel and logs"),
     ("agent", "Agent", "manage_guild", "Talking to Azi and letting her manage the server"),
+    ("embeds", "Embeds", "manage_messages", "Post or edit custom embeds as Azi"),
     ("polls", "Polls", "manage_guild", "Polls Azi sends to everyone's DMs, voted with reactions"),
     ("memory", "Memory", "manage_guild", "What Azi remembers about this server and its people"),
     ("voice", "Voice", "manage_guild", "Azi joins calls, says who joined and talks with people"),
@@ -181,6 +183,7 @@ class Dashboard(commands.Cog, name="Dashboard"):
         self.started = time.time()
         self.runner: Optional[web.AppRunner] = None
         self.message_counts: Dict[int, int] = defaultdict(int)
+        self.embed_drafts: Dict[tuple, dict] = {}  # (guild, user) -> last embed form, so nothing is lost
 
     async def cog_load(self):
         self.bot.add_check(self.module_check)
@@ -545,6 +548,8 @@ class Dashboard(commands.Cog, name="Dashboard"):
                     f'press. Everything she does goes to the log channel.</p>')
         if section == "polls":
             return self.polls_form(guild)
+        if section == "embeds":
+            return self.embeds_form(guild, sess)
         if section == "memory":
             rows = db.execute("SELECT * FROM azi_memory WHERE guild_id=? ORDER BY id DESC", (guild.id,)).fetchall() \
                 if db.execute("SELECT name FROM sqlite_master WHERE name='azi_memory'").fetchone() else []
@@ -597,6 +602,91 @@ class Dashboard(commands.Cog, name="Dashboard"):
             return ('<p class="note">Give extra roles access to single sections. Admins always see everything.</p>'
                     + "".join(rows))
         return ""
+
+    EMBED_FIELDS = ("channel_id", "edit_link", "content", "author", "title", "url", "description", "color",
+                    "image_url", "thumbnail_url", "footer")
+
+    def embeds_form(self, guild: discord.Guild, sess) -> str:
+        d = self.embed_drafts.get((guild.id, sess["user_id"]), {})
+        v = lambda k, default="": esc(str(d.get(k, default)))  # noqa: E731
+        chk = lambda k: " checked" if d.get(k) else ""  # noqa: E731
+        return (f'<p class="note">Build an embed and Azi posts it. To change one she already posted, paste its message '
+                f'link (right-click the message, Copy Message Link) and save again. :custom_emoji: names work everywhere.</p>'
+                f'<div class="row"><div><label>Post in</label><select name="channel_id">'
+                f'{self.channel_options(guild, d.get("channel_id") or None, none_label="(pick a channel)")}</select></div>'
+                f'<div><label>Or edit this message <small>\u00b7 message link</small></label>'
+                f'<input type="text" name="edit_link" value="{v("edit_link")}" placeholder="https://discord.com/channels/..."></div></div>'
+                f'<label>Message above the embed <small>\u00b7 optional, can ping roles</small></label>'
+                f'<input type="text" name="content" maxlength="2000" value="{v("content")}">'
+                f'<div class="row"><div><label>Author line <small>\u00b7 small text on top</small></label>'
+                f'<input type="text" name="author" maxlength="256" value="{v("author")}"></div>'
+                f'<div style="flex:0 0 auto"><label>&nbsp;</label><label class="check"><input type="checkbox" '
+                f'name="author_icon" value="1"{chk("author_icon")}> Server icon next to it</label></div></div>'
+                f'<div class="row"><div><label>Title</label><input type="text" name="title" maxlength="256" value="{v("title")}"></div>'
+                f'<div><label>Title link <small>\u00b7 optional</small></label><input type="text" name="url" value="{v("url")}" '
+                f'placeholder="https://..."></div></div>'
+                f'<label>Text <small>\u00b7 **bold**, __underline__, # heading, - lists, emojis</small></label>'
+                f'<textarea name="description" rows="8" maxlength="4096">{v("description")}</textarea>'
+                f'<div class="row"><div style="flex:0 0 160px"><label>Color</label><input type="color" name="color" '
+                f'value="{v("color", "#3a6ff8")}" style="width:100%;height:36px;background:none;border:1px solid var(--line2);'
+                f'border-radius:8px"></div>'
+                f'<div><label>Big image <small>\u00b7 upload, or a link below</small></label>'
+                f'<input type="file" name="image_file" accept="image/png,image/jpeg,image/gif,image/webp"></div></div>'
+                f'<div class="row"><div><label>Big image link</label><input type="text" name="image_url" value="{v("image_url")}" '
+                f'placeholder="https://..."></div><div><label>Small image link <small>\u00b7 top right</small></label>'
+                f'<input type="text" name="thumbnail_url" value="{v("thumbnail_url")}" placeholder="https://..."></div></div>'
+                f'<div class="row"><div><label>Footer</label><input type="text" name="footer" maxlength="2048" value="{v("footer")}"></div>'
+                f'<div style="flex:0 0 auto"><label>&nbsp;</label><label class="check"><input type="checkbox" name="timestamp" '
+                f'value="1"{chk("timestamp")}> Show the time</label></div></div>')
+
+    async def embeds_save(self, guild: discord.Guild, member: discord.Member, sess, data) -> str:
+        from modules import _embeds
+        draft = {k: str(data.get(k, "")) for k in self.EMBED_FIELDS}
+        draft["author_icon"], draft["timestamp"] = data.get("author_icon") == "1", data.get("timestamp") == "1"
+        self.embed_drafts[(guild.id, sess["user_id"])] = draft
+        upload = data.get("image_file")
+        blob = upload.file.read(8 * 1024 * 1024 + 1) if upload is not None and getattr(upload, "file", None) else b""
+        if blob and (len(blob) > 8 * 1024 * 1024 or blob[:4] not in (b"\x89PNG", b"\xff\xd8\xff\xe0", b"\xff\xd8\xff\xe1",
+                                                                     b"\xff\xd8\xff\xdb", b"GIF8", b"RIFF")):
+            return "Not sent: the image has to be a PNG, JPG, GIF or WebP under 8 MB."
+        e, error = _embeds.build(guild, draft["title"], draft["description"], draft["color"], draft["author"],
+                                 draft["author_icon"], draft["footer"], draft["timestamp"], draft["image_url"],
+                                 draft["thumbnail_url"], draft["url"], has_upload=bool(blob))
+        if e is None:
+            return f"Not sent. {error}"
+        content = _embeds.emojis(draft["content"].strip(), guild)[:2000] or None
+        files = [discord.File(io.BytesIO(blob), filename="image.png")] if blob else []
+        mentions = discord.AllowedMentions(everyone=member.guild_permissions.mention_everyone, roles=True, users=True)
+        try:
+            if draft["edit_link"].strip():
+                ch_id, msg_id, error = _embeds.parse_link(draft["edit_link"], guild)
+                channel = guild.get_channel(ch_id) if ch_id else None
+                if error or not isinstance(channel, discord.TextChannel):
+                    return f"Not saved. {error or 'That channel is gone.'}"
+                if not channel.permissions_for(member).manage_messages:
+                    return f"Not saved: you can't manage messages in #{channel.name}."
+                msg = await channel.fetch_message(msg_id)
+                if msg.author.id != self.bot.user.id:
+                    return "Not saved: Azi can only edit her own messages."
+                kwargs = {"content": content, "embed": e, "allowed_mentions": mentions}
+                if files:
+                    kwargs["attachments"] = files
+                await msg.edit(**kwargs)
+                return f"Edited the message in #{channel.name}."
+            channel = guild.get_channel(int(draft["channel_id"])) if draft["channel_id"].isdigit() else None
+            if not isinstance(channel, discord.TextChannel):
+                return "Not sent: pick a channel (or paste a message link to edit)."
+            if not channel.permissions_for(member).send_messages:
+                return f"Not sent: you can't post in #{channel.name} yourself."
+            msg = await channel.send(content=content, embed=e, files=files, allowed_mentions=mentions)
+        except discord.NotFound:
+            return "Not saved: that message doesn't exist anymore."
+        except discord.Forbidden:
+            return "Discord didn't let Azi do that. She probably can't see or post in that channel."
+        except discord.HTTPException as ex:
+            return f"Discord refused it: {ex.text or ex}"
+        log.info("%s posted an embed in #%s", sess["name"], channel.name)
+        return f"Posted in #{channel.name}. To change it later, paste this into the edit box: {msg.jump_url}"
 
     def polls_form(self, guild: discord.Guild) -> str:
         polls_cog = self.bot.get_cog("Polls")
@@ -773,6 +863,8 @@ class Dashboard(commands.Cog, name="Dashboard"):
                                      "agent_channel_ids": [i for i in ids if isinstance(guild.get_channel(i), discord.TextChannel)]})
         elif section == "polls":
             flash = await self.polls_save(guild, sess, data)
+        elif section == "embeds":
+            flash = await self.embeds_save(guild, member, sess, data)
         elif section == "memory":
             forget = [int(v) for v in data.getall("forget", []) if v.isdigit()]
             if forget:

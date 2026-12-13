@@ -108,7 +108,13 @@ TOOLS = [
     tool("remove_role", "Take a role from a member.", {"member": S, "role": S}, ["member", "role"]),
     tool("timeout_member", "Time out a member for some minutes (0 removes the timeout).",
          {"member": S, "minutes": {"type": "integer"}, "reason": S}, ["member", "minutes"]),
-    tool("send_message", "Post a message in a channel as Azi.", {"channel": CH, "text": S}, ["channel", "text"]),
+    tool("send_message", "Post a message in a channel as Azi: plain text, an embed, or both. Use an embed for "
+                         "announcements, rules and anything that should look nice.",
+         {"channel": CH, "text": {"type": "string", "description": "Plain message text (optional if there's an embed)"},
+          "embed_title": S, "embed_text": {"type": "string", "description": "Embed body; Discord markdown works"},
+          "embed_color": {"type": "string", "description": "hex like #3a6ff8 (default Azi blue)"},
+          "embed_image_url": {"type": "string", "description": "https link to a big image"},
+          "embed_footer": S}, ["channel"]),
     tool("remember", "Save a note to your long-term memory for this server.",
          {"note": {"type": "string", "description": "One short fact, max ~200 characters"},
           "about": {"type": "string", "description": "Who or what it's about (a person's name, 'server', ...)"}},
@@ -556,8 +562,19 @@ class Agent(commands.Cog, name="Agent"):
             ch = self.find_channel(guild, a["channel"], current=message.channel)
             if not isinstance(ch, discord.TextChannel) or not ch.permissions_for(author).send_messages:
                 raise Refused(f"{author.display_name} can't post in that channel")
-            await ch.send(a["text"][:2000], allowed_mentions=discord.AllowedMentions.none())
-            return f"Posted in {ch.mention}"
+            from modules import _embeds
+            e = None
+            if any(a.get(k) for k in ("embed_title", "embed_text", "embed_image_url", "embed_footer")):
+                e, error = _embeds.build(guild, a.get("embed_title") or "", a.get("embed_text") or "",
+                                         a.get("embed_color") or "", footer=a.get("embed_footer") or "",
+                                         image_url=a.get("embed_image_url") or "")
+                if e is None:
+                    return f"Failed: {error}"
+            text = _embeds.emojis((a.get("text") or "").strip(), guild)[:2000] or None
+            if text is None and e is None:
+                return "Failed: nothing to post (no text and no embed)"
+            await ch.send(text, embed=e, allowed_mentions=discord.AllowedMentions.none())
+            return f"Posted in {ch.mention}" + (" (with an embed)" if e else "")
 
         return f"Unknown tool {name}"
 
