@@ -57,6 +57,7 @@ SECTIONS = [
     ("jail", "Jail", "moderate_members", "Jail role and channel"),
     ("tickets", "Tickets", "moderate_members", "Ticket category, panel and logs"),
     ("agent", "Agent", "manage_guild", "Talking to Azi and letting her manage the server"),
+    ("activity", "Activity check", "manage_guild", "Who's still around: react within 48 hours, live list of who did"),
     ("embeds", "Embeds", "manage_messages", "Post or edit custom embeds as Azi"),
     ("polls", "Polls", "manage_guild", "Polls Azi sends to everyone's DMs, voted with reactions"),
     ("memory", "Memory", "manage_guild", "What Azi remembers about this server and its people"),
@@ -554,6 +555,8 @@ class Dashboard(commands.Cog, name="Dashboard"):
             return self.polls_form(guild)
         if section == "embeds":
             return self.embeds_form(guild, sess)
+        if section == "activity":
+            return self.activity_form(guild)
         if section == "memory":
             rows = db.execute("SELECT * FROM azi_memory WHERE guild_id=? ORDER BY id DESC", (guild.id,)).fetchall() \
                 if db.execute("SELECT name FROM sqlite_master WHERE name='azi_memory'").fetchone() else []
@@ -606,6 +609,94 @@ class Dashboard(commands.Cog, name="Dashboard"):
             return ('<p class="note">Give extra roles access to single sections. Admins always see everything.</p>'
                     + "".join(rows))
         return ""
+
+    def activity_form(self, guild: discord.Guild) -> str:
+        act = self.bot.get_cog("Activity")
+        if act is None:
+            return '<p class="note">The Activity module is turned off (General page).</p>'
+        from modules.activity import DEFAULT_TEXT
+        g = lambda key, default=None: get_setting(guild.id, key, default)  # noqa: E731
+        pings = ('<option value="">(no ping)</option><option value="everyone">@everyone</option>'
+                 + self.role_options(guild, []))
+        rows = []
+        for c in db.execute("SELECT * FROM activity_checks WHERE guild_id=? ORDER BY id DESC LIMIT 10",
+                            (guild.id,)).fetchall():
+            reacted, missing = act.split(c)
+            total = len(reacted) + len(missing)
+            pct = round(len(reacted) / total * 100) if total else 0
+            ch = guild.get_channel(c["channel_id"])
+            role = guild.get_role(c["role_id"]) if c["role_id"] else None
+            state = '<span class="live"></span>open' if c["status"] == "open" else "closed"
+            close = (f'<label class="check" style="margin-top:8px"><input type="checkbox" name="close" value="{c["id"]}"> '
+                     f'Close it now</label>') if c["status"] == "open" else ""
+            missing_names = ", ".join(esc(m.display_name) for m in missing[:60]) + (" ..." if len(missing) > 60 else "")
+            rows.append(f'<div class="card" style="background:var(--bg)"><b>#{c["id"]} in #{esc(ch.name if ch else "deleted")}</b>'
+                        f'<p class="note" style="margin:4px 0 12px">{state} \u00b7 checks {esc("@" + role.name if role else "everyone")} '
+                        f'\u00b7 {"closed" if c["status"] != "open" else "closes"} {when(c["closes_at"])}</p>'
+                        f'<div style="display:flex;gap:12px;align-items:center"><div style="flex:1;height:8px;background:var(--s2);'
+                        f'border-radius:4px"><div style="width:{pct}%;height:8px;background:var(--accent);border-radius:4px"></div></div>'
+                        f'<span class="mono">{len(reacted)}/{total} \u00b7 {pct}%</span></div>'
+                        f'<p class="note" style="margin:12px 0 0">Not reacted: {missing_names or "nobody"}</p>{close}</div>')
+        return (f'<p class="note">Azi posts the message, people react, and a live list shows everyone who did and '
+                f'didn\'t, updated every 15 seconds. It closes by itself after the time you set.</p>'
+                f'<div class="row"><div><label>Post in</label><select name="channel_id">'
+                f'{self.channel_options(guild, g("activity_channel_id"), none_label="(pick a channel)")}</select></div>'
+                f'<div><label>Live list in</label><select name="list_channel_id">'
+                f'{self.channel_options(guild, g("activity_list_channel_id"), none_label="(no live list)")}</select></div></div>'
+                f'<label>Message <small>\u00b7 {{emoji}} and {{hours}} get filled in \u00b7 Discord formatting and :custom_emoji: work</small></label>'
+                f'<textarea name="text" rows="4" maxlength="3000">{esc(g("activity_text") or DEFAULT_TEXT)}</textarea>'
+                f'<div class="row"><div style="flex:0 0 140px"><label>React with</label><input type="text" name="emoji" '
+                f'value="{esc(g("activity_emoji") or "✅")}"></div>'
+                f'<div style="flex:0 0 140px"><label>Open for (hours)</label><input type="text" name="hours" value="48"></div>'
+                f'<div><label>Who has to react</label><select name="role_id">{self.role_options(guild, [], none_label="(everyone)")}</select></div>'
+                f'<div><label>Ping</label><select name="ping">{pings}</select></div></div>'
+                f'<label class="check"><input type="checkbox" name="confirm" value="1"> Start the activity check now</label>'
+                f'<h2>Activity checks</h2>{"".join(rows) or "<p class=note>None yet</p>"}')
+
+    async def activity_save(self, guild: discord.Guild, member: discord.Member, sess, data) -> str:
+        act = self.bot.get_cog("Activity")
+        if act is None:
+            return "The Activity module is turned off."
+        from modules import _embeds
+        from modules.activity import parse_emoji
+        closed = [int(v) for v in data.getall("close", []) if v.isdigit()]
+        for cid in closed:
+            if db.execute("SELECT 1 FROM activity_checks WHERE id=? AND guild_id=?", (cid, guild.id)).fetchone():
+                await act.close(cid)
+        if data.get("confirm") != "1":
+            return f"Closed {len(closed)} check(s)." if closed else "Nothing started: tick \"Start the activity check now\"."
+        ch_id, list_id = str(data.get("channel_id", "")), str(data.get("list_channel_id", ""))
+        channel = guild.get_channel(int(ch_id)) if ch_id.isdigit() else None
+        list_channel = guild.get_channel(int(list_id)) if list_id.isdigit() else None
+        if not isinstance(channel, discord.TextChannel):
+            return "Not started: pick the channel to post in."
+        emoji, error = parse_emoji(str(data.get("emoji", "")), guild)
+        if error:
+            return f"Not started: {error}"
+        try:
+            hours = max(0.1, min(24 * 14, float(str(data.get("hours", "48")).replace(",", ".") or 48)))
+        except ValueError:
+            hours = 48.0
+        role_id = int(data["role_id"]) if str(data.get("role_id", "")).isdigit() and guild.get_role(int(data["role_id"])) else None
+        ping_value = str(data.get("ping", ""))
+        if ping_value == "everyone" and not member.guild_permissions.mention_everyone:
+            return "Not started: you can't ping @everyone yourself."
+        ping = "@everyone" if ping_value == "everyone" else (
+            guild.get_role(int(ping_value)).mention if ping_value.isdigit() and guild.get_role(int(ping_value)) else "")
+        text = _embeds.emojis(str(data.get("text", "")).strip(), guild)[:3000] or None
+        from modules.activity import DEFAULT_TEXT
+        save_settings(guild.id, {"activity_channel_id": channel.id,
+                                 "activity_list_channel_id": list_channel.id if isinstance(list_channel, discord.TextChannel) else None,
+                                 "activity_text": text if text != DEFAULT_TEXT else None, "activity_emoji": emoji})
+        try:
+            cid = await act.start(guild, sess["user_id"], channel, text or DEFAULT_TEXT, emoji, hours, role_id,
+                                  list_channel.id if isinstance(list_channel, discord.TextChannel) else None, ping)
+        except discord.Forbidden:
+            return f"Discord didn't let Azi post in #{channel.name}."
+        except discord.HTTPException as ex:
+            return f"Discord refused it: {ex.text or ex}"
+        where = f" The live list is in #{list_channel.name}." if isinstance(list_channel, discord.TextChannel) else ""
+        return f"Activity check #{cid} started in #{channel.name}, closes in {hours:g} hours.{where}"
 
     EMBED_FIELDS = ("channel_id", "edit_link", "content", "author", "title", "url", "description", "color",
                     "image_url", "thumbnail_url", "footer")
@@ -870,6 +961,8 @@ class Dashboard(commands.Cog, name="Dashboard"):
             flash = await self.polls_save(guild, sess, data)
         elif section == "embeds":
             flash = await self.embeds_save(guild, member, sess, data)
+        elif section == "activity":
+            flash = await self.activity_save(guild, member, sess, data)
         elif section == "memory":
             forget = [int(v) for v in data.getall("forget", []) if v.isdigit()]
             if forget:
