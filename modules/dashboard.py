@@ -57,6 +57,8 @@ SECTIONS = [
     ("jail", "Jail", "moderate_members", "Jail role and channel"),
     ("tickets", "Tickets", "moderate_members", "Ticket category, panel and logs"),
     ("agent", "Agent", "manage_guild", "Talking to Azi and letting her manage the server"),
+    ("levels", "Levels", "manage_guild", "XP for chatting, rank cards, level roles and the Arcane import"),
+    ("counting", "Counting", "manage_guild", "A channel where everyone counts up together"),
     ("activity", "Activity check", "manage_guild", "Who's still around: react within 48 hours, live list of who did"),
     ("embeds", "Embeds", "manage_messages", "Post or edit custom embeds as Azi"),
     ("polls", "Polls", "manage_guild", "Polls Azi sends to everyone's DMs, voted with reactions"),
@@ -557,6 +559,10 @@ class Dashboard(commands.Cog, name="Dashboard"):
             return self.embeds_form(guild, sess)
         if section == "activity":
             return self.activity_form(guild)
+        if section == "levels":
+            return self.levels_form(guild)
+        if section == "counting":
+            return self.counting_form(guild)
         if section == "memory":
             rows = db.execute("SELECT * FROM azi_memory WHERE guild_id=? ORDER BY id DESC", (guild.id,)).fetchall() \
                 if db.execute("SELECT name FROM sqlite_master WHERE name='azi_memory'").fetchone() else []
@@ -609,6 +615,139 @@ class Dashboard(commands.Cog, name="Dashboard"):
             return ('<p class="note">Give extra roles access to single sections. Admins always see everything.</p>'
                     + "".join(rows))
         return ""
+
+    def levels_form(self, guild: discord.Guild) -> str:
+        lv = self.bot.get_cog("Leveling")
+        if lv is None:
+            return '<p class="note">The Leveling module is turned off (General page).</p>'
+        from modules.leveling import level_of, short
+        c = lv.conf(guild.id)
+        on = " checked" if c["enabled"] else ""
+        ann = c["channel"]
+        ann_opts = (f'<option value=""{"" if ann else " selected"}>(the channel they leveled up in)</option>'
+                    f'<option value="off"{" selected" if ann == "off" else ""}>(don\'t announce)</option>'
+                    + "".join(f'<option value="{ch.id}"{" selected" if ann == ch.id else ""}>#{esc(ch.name)}</option>'
+                              for ch in guild.text_channels))
+        no_ch = "".join(f'<option value="{ch.id}"{" selected" if ch.id in c["no_xp_channels"] else ""}>'
+                        f'{"#" if isinstance(ch, discord.TextChannel) else "[category] "}{esc(ch.name)}</option>'
+                        for ch in [*guild.categories, *guild.text_channels])
+        rewards = sorted(c["rewards"].items())[:15] + [(None, None)] * 5
+        reward_rows = "".join(
+            f'<div class="row" style="margin-bottom:8px"><div style="flex:0 0 120px"><input type="text" name="reward_level" '
+            f'placeholder="level" value="{lvl if lvl is not None else ""}"></div><div><select name="reward_role">'
+            f'{self.role_options(guild, [role] if role else [], none_label="(no role)")}</select></div></div>'
+            for lvl, role in rewards)
+        board = "".join(
+            f'<tr><td class="mono">#{i}</td><td>{self.user_label(r["user_id"])}</td><td>{level_of(r["xp"])[0]}</td>'
+            f'<td class="mono">{short(r["xp"])}</td><td class="mono">{r["messages"]}</td></tr>'
+            for i, r in enumerate(lv.top(guild.id, 25), start=1))
+        return (f'<label class="check"><input type="checkbox" name="lvl_enabled" value="1"{on}> Give XP for chatting</label>'
+                f'<div class="row"><div><label>XP per message <small>\u00b7 random between</small></label>'
+                f'<div class="row"><input type="text" name="lvl_min" value="{c["min"]}"><input type="text" name="lvl_max" value="{c["max"]}"></div></div>'
+                f'<div><label>Cooldown <small>\u00b7 seconds between messages that count</small></label>'
+                f'<input type="text" name="lvl_cooldown" value="{c["cooldown"]}"></div></div>'
+                f'<p class="note">15 to 25 XP with a 60 second cooldown is the same as Arcane and MEE6.</p>'
+                f'<label>Level-up message</label><select name="lvl_channel_id">{ann_opts}</select>'
+                f'<input type="text" name="lvl_message" maxlength="500" value="{esc(c["message"])}" style="margin-top:8px">'
+                f'<p class="note">{{user}} pings them, {{name}} is their name, {{level}} is the new level.</p>'
+                f'<label>No XP in <small>\u00b7 channels or whole categories</small></label>'
+                f'<select name="lvl_no_xp_channels" multiple>{no_ch}</select>'
+                f'<label>No XP for these roles</label>'
+                f'<select name="lvl_no_xp_roles" multiple>{self.role_options(guild, c["no_xp_roles"])}</select>'
+                f'<label>Level roles</label>{reward_rows}'
+                f'<label class="check"><input type="checkbox" name="lvl_stack" value="1"{" checked" if c["stack"] else ""}> '
+                f'Keep the lower level roles too <small class="note">(untick: only the highest one)</small></label>'
+                f'<h2>Import levels</h2>'
+                f'<p class="note">From Arcane: open your server\'s Arcane leaderboard in Chrome on a computer, press F12, '
+                f'open the Network tab, reload the page, type <span class="mono">leaderboard</span> in the filter box, click '
+                f'the request that shows up, open Response, select everything and copy it here. Scroll the leaderboard to '
+                f'the bottom first so it loads everyone, and paste each response if there are several.</p>'
+                f'<p class="note">Or one member per line: <span class="mono">user ID or name, level</span> '
+                f'(or <span class="mono">, 12345 xp</span>).</p>'
+                f'<textarea name="import" rows="6" placeholder="[{{&quot;id&quot;: &quot;123...&quot;, &quot;level&quot;: 25}}]'
+                f'&#10;Nextrix, 25&#10;578263492629626922, 41000 xp"></textarea>'
+                f'<label class="check"><input type="checkbox" name="import_overwrite" value="1"> Replace XP people already '
+                f'have in Azi <small class="note">(otherwise the higher one wins)</small></label>'
+                f'<h2>Leaderboard</h2><div class="card" style="overflow:auto;background:var(--bg)"><table><tr><th>Rank</th>'
+                f'<th>Member</th><th>Level</th><th>XP</th><th>Messages</th></tr>'
+                f'{board or "<tr><td colspan=5 class=note>Nobody has XP yet</td></tr>"}</table></div>')
+
+    async def levels_save(self, guild: discord.Guild, data) -> str:
+        lv = self.bot.get_cog("Leveling")
+        if lv is None:
+            return "The Leveling module is turned off."
+        from modules.leveling import parse_import
+
+        def num(key, default, lo, hi):
+            try:
+                return max(lo, min(hi, int(str(data.get(key, default)).strip())))
+            except ValueError:
+                return default
+
+        ann = str(data.get("lvl_channel_id", ""))
+        rewards = {}
+        for lvl, role in zip(data.getall("reward_level", []), data.getall("reward_role", [])):
+            if str(lvl).strip().isdigit() and str(role).isdigit() and guild.get_role(int(role)):
+                rewards[str(int(lvl))] = int(role)
+        no_ch = [int(v) for v in data.getall("lvl_no_xp_channels", []) if v.isdigit() and guild.get_channel(int(v))]
+        save_settings(guild.id, {
+            "lvl_enabled": data.get("lvl_enabled") == "1",
+            "lvl_min": num("lvl_min", 15, 0, 1000), "lvl_max": num("lvl_max", 25, 0, 1000),
+            "lvl_cooldown": num("lvl_cooldown", 60, 0, 3600),
+            "lvl_channel_id": "off" if ann == "off" else (int(ann) if ann.isdigit() and guild.get_channel(int(ann)) else None),
+            "lvl_message": str(data.get("lvl_message", "")).strip()[:500] or None,
+            "lvl_no_xp_channels": no_ch,
+            "lvl_no_xp_roles": [int(v) for v in data.getall("lvl_no_xp_roles", []) if v.isdigit() and guild.get_role(int(v))],
+            "lvl_rewards": rewards, "lvl_stack": data.get("lvl_stack") == "1"})
+        flash = "Saved."
+        text = str(data.get("import", "")).strip()
+        if text:
+            found, problems = parse_import(text, guild)
+            if found:
+                lv.import_xp(guild.id, found, overwrite=data.get("import_overwrite") == "1")
+                asyncio.create_task(lv.sync_all_roles(guild))
+                flash = f"Saved. Imported {len(found)} member(s)" + (", giving out level roles in the background." if rewards else ".")
+            if problems:
+                flash += " " + " ".join(problems[:5]) + (f" (and {len(problems) - 5} more)" if len(problems) > 5 else "")
+        elif rewards:
+            asyncio.create_task(lv.sync_all_roles(guild))
+        return flash
+
+    def counting_form(self, guild: discord.Guild) -> str:
+        if self.bot.get_cog("Counting") is None:
+            return '<p class="note">The Counting module is turned off (General page).</p>'
+        from modules.counting import state
+        g = lambda key, default=None: get_setting(guild.id, key, default)  # noqa: E731
+        s = state(guild.id)
+        chk = lambda key, default: " checked" if g(key, default) else ""  # noqa: E731
+        return (f'<label>Counting channel</label><select name="count_channel_id">'
+                f'{self.channel_options(guild, g("count_channel_id"), none_label="(off)")}</select>'
+                f'<label class="check"><input type="checkbox" name="count_no_twice" value="1"{chk("count_no_twice", True)}> '
+                f'Nobody can count twice in a row</label>'
+                f'<label class="check"><input type="checkbox" name="count_reset" value="1"{chk("count_reset", True)}> '
+                f'A wrong number starts it again from 1</label>'
+                f'<label class="check"><input type="checkbox" name="count_delete_other" value="1"{chk("count_delete_other", False)}> '
+                f'Delete messages that aren\'t numbers</label>'
+                f'<div class="row"><div><label>Current number <small>\u00b7 change it to fix the count</small></label>'
+                f'<input type="text" name="count_current" value="{s["current"]}"></div>'
+                f'<div><label>Record</label><input type="text" value="{s["record"]}" disabled></div>'
+                f'<div><label>Times it went wrong</label><input type="text" value="{s["fails"]}" disabled></div></div>')
+
+    def counting_save(self, guild: discord.Guild, data) -> str:
+        if self.bot.get_cog("Counting") is None:
+            return "The Counting module is turned off."
+        from modules.counting import state
+        ch = str(data.get("count_channel_id", ""))
+        save_settings(guild.id, {
+            "count_channel_id": int(ch) if ch.isdigit() and isinstance(guild.get_channel(int(ch)), discord.TextChannel) else None,
+            "count_no_twice": data.get("count_no_twice") == "1", "count_reset": data.get("count_reset") == "1",
+            "count_delete_other": data.get("count_delete_other") == "1"})
+        cur = str(data.get("count_current", "")).strip()
+        if cur.isdigit() and int(cur) != state(guild.id)["current"]:
+            db.execute("UPDATE counting SET current=?, last_user=NULL, last_message=NULL WHERE guild_id=?", (int(cur), guild.id))
+            db.commit()
+            return f"Saved. The next number is {int(cur) + 1}."
+        return "Saved."
 
     def activity_form(self, guild: discord.Guild) -> str:
         act = self.bot.get_cog("Activity")
@@ -963,6 +1102,10 @@ class Dashboard(commands.Cog, name="Dashboard"):
             flash = await self.embeds_save(guild, member, sess, data)
         elif section == "activity":
             flash = await self.activity_save(guild, member, sess, data)
+        elif section == "levels":
+            flash = await self.levels_save(guild, data)
+        elif section == "counting":
+            flash = self.counting_save(guild, data)
         elif section == "memory":
             forget = [int(v) for v in data.getall("forget", []) if v.isdigit()]
             if forget:
