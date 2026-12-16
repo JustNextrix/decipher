@@ -61,6 +61,18 @@ def placement_rating(score: float) -> float:
     return 600 + max(0.0, min(100.0, score)) * 9
 
 
+RANK_BASE = 600  # where the placement range starts
+
+
+def rank_step(guild_id: int) -> int:
+    return int(get_setting(guild_id, "sk_rank_step", 150) or 150)
+
+
+def rank_start(i: int, step: int) -> int:
+    """Rating where rank number i (0 = lowest) begins."""
+    return 0 if i == 0 else RANK_BASE + i * step
+
+
 def row(guild_id: int, discord_id: int):
     r = db.execute("SELECT * FROM skill WHERE guild_id=? AND discord_id=?", (guild_id, discord_id)).fetchone()
     if r is None:
@@ -102,9 +114,11 @@ class Skill(commands.Cog, name="Skill"):
     # ---------- settings ----------
     @staticmethod
     def tiers(guild_id: int) -> list:
-        """[(min rating, role id)] from highest to lowest."""
-        raw = get_setting(guild_id, "sk_tiers", {}) or {}
-        return sorted(((int(k), int(v)) for k, v in raw.items()), reverse=True)
+        """[(min rating, role id)] from highest to lowest. Ranks are evenly spaced: the lowest covers everything
+        below RANK_BASE + step, then every rank is `step` points wide."""
+        roles = [int(r) for r in (get_setting(guild_id, "sk_rank_roles", []) or [])]
+        step = rank_step(guild_id)
+        return sorted(((rank_start(i, step), rid) for i, rid in enumerate(roles)), reverse=True)
 
     @staticmethod
     def api_key(guild_id: int, regenerate: bool = False) -> str:

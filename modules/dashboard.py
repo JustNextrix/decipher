@@ -649,13 +649,20 @@ class Dashboard(commands.Cog, name="Dashboard"):
             return '<p class="note">The Skill module is turned off (General page).</p>'
         g = lambda key, default=None: get_setting(guild.id, key, default)  # noqa: E731
         key = sk.api_key(guild.id)
-        tiers = sk.tiers(guild.id)[:12]
-        tiers += [(None, None)] * max(2, 8 - len(tiers))  # always room for 8 ranks
+        from modules.skill import rank_start, rank_step
+        step = rank_step(guild.id)
+        chosen = [int(x) for x in (g("sk_rank_roles", []) or [])][:12]
+        slots = chosen + [None] * max(2, 8 - len(chosen))  # always room for 8 ranks
+
+        def rank_label(i):
+            if i == 0:
+                return f"Rank 1, the lowest <small>\u00b7 below {rank_start(1, step)}</small>"
+            return f"Rank {i + 1} <small>\u00b7 from {rank_start(i, step)}</small>"
+
         tier_rows = "".join(
-            f'<div class="row" style="margin-bottom:8px"><div style="flex:0 0 140px"><input type="text" name="tier_min" '
-            f'placeholder="from rating" value="{m if m is not None else ""}"></div><div><select name="tier_role">'
-            f'{self.role_options(guild, [r] if r else [], none_label="(no role)")}</select></div></div>'
-            for m, r in tiers)
+            f'<label>{rank_label(i)}</label><select name="rank_role">'
+            f'{self.role_options(guild, [r] if r else [], none_label="(no role)")}</select>'
+            for i, r in enumerate(slots))
         rows = db.execute("SELECT s.discord_id, s.tk_rating, s.tk_games, s.tk_placed, s.tk_wins, s.tk_losses, s.dim_grade, "
                           "l.roblox_name FROM skill s LEFT JOIN roblox_links l ON l.guild_id=s.guild_id AND "
                           "l.discord_id=s.discord_id WHERE s.guild_id=? ORDER BY (s.tk_games>0 OR s.tk_placed=1) DESC, "
@@ -678,9 +685,12 @@ class Dashboard(commands.Cog, name="Dashboard"):
                 f'<h2>Trainers</h2>'
                 f'<label>Trainer roles <small>\u00b7 can grade Dimension with !grade</small></label>'
                 f'<select name="sk_trainer_roles" multiple>{self.role_options(guild, g("sk_trainer_roles", []))}</select>'
-                f'<h2>Tier roles</h2>'
-                f'<p class="note">Everyone starts at 1000. The placement test puts people between 600 and 1500, '
-                f'then ranked 1v1s move them up and down. Each person gets only the highest tier they reached.</p>'
+                f'<h2>Rank roles</h2>'
+                f'<p class="note">Pick your ranks from the lowest to the highest. Azi spaces them evenly, every rank is '
+                f'the same number of points wide. The placement test puts people between 600 and 1500, then ranked 1v1s '
+                f'move them up and down. Each person holds only their current rank.</p>'
+                f'<label>Points per rank <small>\u00b7 150 fits 6 ranks over the placement range</small></label>'
+                f'<input type="text" name="sk_rank_step" value="{step}">'
                 f'{tier_rows}'
                 f'<label>Unranked role <small>\u00b7 linked but no placement yet, swapped for their rank after it</small></label>'
                 f'<select name="sk_unranked_role">{self.role_options(guild, [g("sk_unranked_role")] if g("sk_unranked_role") else [], none_label="(none)")}</select>'
@@ -694,17 +704,21 @@ class Dashboard(commands.Cog, name="Dashboard"):
         sk = self.bot.get_cog("Skill")
         if sk is None:
             return "The Skill module is turned off."
-        tiers = {}
-        for m, r in zip(data.getall("tier_min", []), data.getall("tier_role", [])):
-            if str(m).strip().isdigit() and str(r).isdigit() and guild.get_role(int(r)):
-                tiers[str(int(m))] = int(r)
+        ranks = []
+        for r in data.getall("rank_role", []):
+            if str(r).isdigit() and guild.get_role(int(r)) and int(r) not in ranks:
+                ranks.append(int(r))
+        try:
+            step = max(25, min(1000, int(str(data.get("sk_rank_step", "150")).strip())))
+        except ValueError:
+            step = 150
         ch = str(data.get("sk_live_channel", ""))
         live = int(ch) if ch.isdigit() and isinstance(guild.get_channel(int(ch)), discord.TextChannel) else None
         if live != get_setting(guild.id, "sk_live_channel"):
             save_settings(guild.id, {"sk_live_message": None})
         save_settings(guild.id, {
             "sk_trainer_roles": [int(v) for v in data.getall("sk_trainer_roles", []) if v.isdigit() and guild.get_role(int(v))],
-            "sk_tiers": tiers, "sk_live_channel": live,
+            "sk_rank_roles": ranks, "sk_rank_step": step, "sk_tiers": None, "sk_live_channel": live,
             "sk_unranked_role": int(ur) if (ur := str(data.get("sk_unranked_role", ""))).isdigit() and guild.get_role(int(ur)) else None})
         sk.dirty.add(guild.id)
         for r in db.execute("SELECT discord_id FROM skill WHERE guild_id=?", (guild.id,)).fetchall():
