@@ -57,6 +57,7 @@ SECTIONS = [
     ("jail", "Jail", "moderate_members", "Jail role and channel"),
     ("tickets", "Tickets", "moderate_members", "Ticket category, panel and logs"),
     ("agent", "Agent", "manage_guild", "Talking to Azi and letting her manage the server"),
+    ("skill", "Skill ranks", "manage_guild", "TKA ranks: Telekinesis from the game, Dimension from trainers"),
     ("levels", "Levels", "manage_guild", "XP for chatting, rank cards, level roles and the Arcane import"),
     ("counting", "Counting", "manage_guild", "A channel where everyone counts up together"),
     ("activity", "Activity check", "manage_guild", "Who's still around: react within 48 hours, live list of who did"),
@@ -201,6 +202,7 @@ class Dashboard(commands.Cog, name="Dashboard"):
             web.get("/g/{gid}/transcripts", self.transcripts), web.get("/g/{gid}/transcripts/{tid}", self.transcript),
             web.get("/g/{gid}/stats", self.stats), web.get("/g/{gid}/status", self.status),
             web.post("/g/{gid}/status/restart", self.restart),
+            web.post("/api/roblox/{action}", self.roblox_api),
             web.get("/g/{gid}/{section}", self.settings_page), web.post("/g/{gid}/{section}", self.settings_save),
         ])
         self.runner = web.AppRunner(app, access_log=None)
@@ -561,6 +563,8 @@ class Dashboard(commands.Cog, name="Dashboard"):
             return self.activity_form(guild)
         if section == "levels":
             return self.levels_form(guild)
+        if section == "skill":
+            return self.skill_form(guild)
         if section == "counting":
             return self.counting_form(guild)
         if section == "memory":
@@ -615,6 +619,96 @@ class Dashboard(commands.Cog, name="Dashboard"):
             return ('<p class="note">Give extra roles access to single sections. Admins always see everything.</p>'
                     + "".join(rows))
         return ""
+
+    async def roblox_api(self, request: web.Request) -> web.Response:
+        """Called by the Roblox game's server (HttpService), never by players."""
+        sk = self.bot.get_cog("Skill")
+        if sk is None:
+            return web.json_response({"error": "the Skill module is turned off"}, status=503)
+        try:
+            data = await request.json()
+            if not isinstance(data, dict):
+                raise ValueError
+        except Exception:
+            return web.json_response({"error": "send JSON"}, status=400)
+        from modules.skill import ApiError
+        try:
+            gid = int(data.get("guild_id", 0))
+            if gid and not module_enabled(gid, "Skill"):
+                return web.json_response({"error": "the Skill module is turned off"}, status=503)
+            out = await sk.api(request.match_info["action"], data, request.headers.get("X-Azi-Key", ""))
+            return web.json_response(out)
+        except ApiError as e:
+            return web.json_response({"error": e.message}, status=e.status)
+        except (TypeError, ValueError):
+            return web.json_response({"error": "bad request"}, status=400)
+
+    def skill_form(self, guild: discord.Guild) -> str:
+        sk = self.bot.get_cog("Skill")
+        if sk is None:
+            return '<p class="note">The Skill module is turned off (General page).</p>'
+        g = lambda key, default=None: get_setting(guild.id, key, default)  # noqa: E731
+        key = sk.api_key(guild.id)
+        tiers = sk.tiers(guild.id)[:12] + [(None, None)] * 4
+        tier_rows = "".join(
+            f'<div class="row" style="margin-bottom:8px"><div style="flex:0 0 140px"><input type="text" name="tier_min" '
+            f'placeholder="from rating" value="{m if m is not None else ""}"></div><div><select name="tier_role">'
+            f'{self.role_options(guild, [r] if r else [], none_label="(no role)")}</select></div></div>'
+            for m, r in tiers)
+        rows = db.execute("SELECT s.discord_id, s.tk_rating, s.tk_games, s.tk_placed, s.tk_wins, s.tk_losses, s.dim_grade, "
+                          "l.roblox_name FROM skill s LEFT JOIN roblox_links l ON l.guild_id=s.guild_id AND "
+                          "l.discord_id=s.discord_id WHERE s.guild_id=? ORDER BY (s.tk_games>0 OR s.tk_placed=1) DESC, "
+                          "s.tk_rating DESC LIMIT 50", (guild.id,)).fetchall()
+        board = "".join(
+            f'<tr><td>{self.user_label(r["discord_id"])}</td><td class="mono">{esc(r["roblox_name"] or "not linked")}</td>'
+            f'<td class="mono">{round(r["tk_rating"]) if (r["tk_games"] or r["tk_placed"]) else "-"}</td>'
+            f'<td class="mono">{r["tk_wins"]}W {r["tk_losses"]}L</td>'
+            f'<td class="mono">{str(r["dim_grade"]) + "/10" if r["dim_grade"] is not None else "-"}</td></tr>'
+            for r in rows)
+        endpoint = (DASH_URL or "https://your-dashboard") + "/api/roblox"
+        return (f'<h2>The game</h2>'
+                f'<p class="note">Put these in the game\'s server script (ServerScriptService), never in a LocalScript. '
+                f'Players can\'t see server scripts, so nobody can fake results.</p>'
+                f'<label>Endpoint</label><input type="text" value="{esc(endpoint)}" readonly>'
+                f'<label>Server ID</label><input type="text" value="{guild.id}" readonly>'
+                f'<label>API key</label><input type="text" value="{esc(key)}" readonly class="mono">'
+                f'<label class="check"><input type="checkbox" name="new_key" value="1"> Make a new key '
+                f'<small class="note">(the old one stops working, so update the game too)</small></label>'
+                f'<h2>Trainers</h2>'
+                f'<label>Trainer roles <small>\u00b7 can grade Dimension with !grade</small></label>'
+                f'<select name="sk_trainer_roles" multiple>{self.role_options(guild, g("sk_trainer_roles", []))}</select>'
+                f'<h2>Tier roles</h2>'
+                f'<p class="note">Everyone starts at 1000. The placement test puts people between 600 and 1500, '
+                f'then ranked 1v1s move them up and down. Each person gets only the highest tier they reached.</p>'
+                f'{tier_rows}'
+                f'<label>Live ranks channel</label><select name="sk_live_channel">'
+                f'{self.channel_options(guild, g("sk_live_channel"), none_label="(off)")}</select>'
+                f'<h2>Members</h2><div class="card" style="overflow:auto;background:var(--bg)"><table><tr><th>Member</th>'
+                f'<th>Roblox</th><th>Telekinesis</th><th>Ranked</th><th>Dimension</th></tr>'
+                f'{board or "<tr><td colspan=5 class=note>Nobody is linked yet</td></tr>"}</table></div>')
+
+    def skill_save(self, guild: discord.Guild, data) -> str:
+        sk = self.bot.get_cog("Skill")
+        if sk is None:
+            return "The Skill module is turned off."
+        tiers = {}
+        for m, r in zip(data.getall("tier_min", []), data.getall("tier_role", [])):
+            if str(m).strip().isdigit() and str(r).isdigit() and guild.get_role(int(r)):
+                tiers[str(int(m))] = int(r)
+        ch = str(data.get("sk_live_channel", ""))
+        live = int(ch) if ch.isdigit() and isinstance(guild.get_channel(int(ch)), discord.TextChannel) else None
+        if live != get_setting(guild.id, "sk_live_channel"):
+            save_settings(guild.id, {"sk_live_message": None})
+        save_settings(guild.id, {
+            "sk_trainer_roles": [int(v) for v in data.getall("sk_trainer_roles", []) if v.isdigit() and guild.get_role(int(v))],
+            "sk_tiers": tiers, "sk_live_channel": live})
+        sk.dirty.add(guild.id)
+        for r in db.execute("SELECT discord_id FROM skill WHERE guild_id=?", (guild.id,)).fetchall():
+            asyncio.create_task(sk.sync_tier(guild.id, r["discord_id"]))
+        if data.get("new_key") == "1":
+            sk.api_key(guild.id, regenerate=True)
+            return "Saved. There's a new API key: put it in the game."
+        return "Saved."
 
     def levels_form(self, guild: discord.Guild) -> str:
         lv = self.bot.get_cog("Leveling")
@@ -1104,6 +1198,8 @@ class Dashboard(commands.Cog, name="Dashboard"):
             flash = await self.activity_save(guild, member, sess, data)
         elif section == "levels":
             flash = await self.levels_save(guild, data)
+        elif section == "skill":
+            flash = self.skill_save(guild, data)
         elif section == "counting":
             flash = self.counting_save(guild, data)
         elif section == "memory":
