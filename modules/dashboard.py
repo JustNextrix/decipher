@@ -649,7 +649,8 @@ class Dashboard(commands.Cog, name="Dashboard"):
             return '<p class="note">The Skill module is turned off (General page).</p>'
         g = lambda key, default=None: get_setting(guild.id, key, default)  # noqa: E731
         key = sk.api_key(guild.id)
-        tiers = sk.tiers(guild.id)[:12] + [(None, None)] * 4
+        tiers = sk.tiers(guild.id)[:12]
+        tiers += [(None, None)] * max(2, 8 - len(tiers))  # always room for 8 ranks
         tier_rows = "".join(
             f'<div class="row" style="margin-bottom:8px"><div style="flex:0 0 140px"><input type="text" name="tier_min" '
             f'placeholder="from rating" value="{m if m is not None else ""}"></div><div><select name="tier_role">'
