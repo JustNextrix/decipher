@@ -279,8 +279,21 @@ class Leveling(commands.Cog, name="Leveling"):
         channel = message.guild.get_channel(c["channel"]) if c["channel"] else message.channel
         if channel is None or c["channel"] == "off":
             return
+        file = None
+        if Image is not None:  # the same card as !xp, under the message
+            try:
+                xp, rank = self.stats(message.guild.id, member.id)
+                lv, into, need = level_of(xp)
+                av = await self.avatar_bytes(member)
+                png = await asyncio.to_thread(rank_card, member.display_name, av, lv, rank, into, need, xp)
+                file = discord.File(io.BytesIO(png), filename="level.png")
+            except Exception:
+                log.exception("Level-up card failed")
         try:
-            await channel.send(embed=embed(text), allowed_mentions=discord.AllowedMentions(users=[member]))
+            if file:
+                await channel.send(text, file=file, allowed_mentions=discord.AllowedMentions(users=[member]))
+            else:
+                await channel.send(text, allowed_mentions=discord.AllowedMentions(users=[member]))
         except discord.HTTPException:
             pass
 
