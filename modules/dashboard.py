@@ -682,6 +682,8 @@ class Dashboard(commands.Cog, name="Dashboard"):
                 f'<p class="note">Everyone starts at 1000. The placement test puts people between 600 and 1500, '
                 f'then ranked 1v1s move them up and down. Each person gets only the highest tier they reached.</p>'
                 f'{tier_rows}'
+                f'<label>Unranked role <small>\u00b7 linked but no placement yet, swapped for their rank after it</small></label>'
+                f'<select name="sk_unranked_role">{self.role_options(guild, [g("sk_unranked_role")] if g("sk_unranked_role") else [], none_label="(none)")}</select>'
                 f'<label>Live ranks channel</label><select name="sk_live_channel">'
                 f'{self.channel_options(guild, g("sk_live_channel"), none_label="(off)")}</select>'
                 f'<h2>Members</h2><div class="card" style="overflow:auto;background:var(--bg)"><table><tr><th>Member</th>'
@@ -702,7 +704,8 @@ class Dashboard(commands.Cog, name="Dashboard"):
             save_settings(guild.id, {"sk_live_message": None})
         save_settings(guild.id, {
             "sk_trainer_roles": [int(v) for v in data.getall("sk_trainer_roles", []) if v.isdigit() and guild.get_role(int(v))],
-            "sk_tiers": tiers, "sk_live_channel": live})
+            "sk_tiers": tiers, "sk_live_channel": live,
+            "sk_unranked_role": int(ur) if (ur := str(data.get("sk_unranked_role", ""))).isdigit() and guild.get_role(int(ur)) else None})
         sk.dirty.add(guild.id)
         for r in db.execute("SELECT discord_id FROM skill WHERE guild_id=?", (guild.id,)).fetchall():
             asyncio.create_task(sk.sync_tier(guild.id, r["discord_id"]))

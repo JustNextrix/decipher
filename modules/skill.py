@@ -131,12 +131,16 @@ class Skill(commands.Cog, name="Skill"):
         guild = self.bot.get_guild(guild_id)
         member = guild.get_member(discord_id) if guild else None
         tiers = self.tiers(guild_id)
-        if member is None or not tiers:
+        unranked = guild.get_role(int(get_setting(guild_id, "sk_unranked_role") or 0)) if guild else None
+        if member is None or (not tiers and unranked is None):
             return
         r = row(guild_id, discord_id)
-        target = self.tier_of(guild_id, r["tk_rating"], r["tk_games"], r["tk_placed"])
-        tier_roles = [guild.get_role(rid) for _, rid in tiers]
-        take = [x for x in tier_roles if x and x in member.roles and x != target and x < guild.me.top_role]
+        if r["tk_games"] or r["tk_placed"]:
+            target = self.tier_of(guild_id, r["tk_rating"], r["tk_games"], r["tk_placed"])
+        else:  # linked but no placement yet
+            target = unranked
+        managed = [guild.get_role(rid) for _, rid in tiers] + [unranked]
+        take = [x for x in managed if x and x in member.roles and x != target and x < guild.me.top_role]
         try:
             if take:
                 await member.remove_roles(*take, reason="Azi: skill tier changed")
@@ -286,6 +290,7 @@ class Skill(commands.Cog, name="Skill"):
                    (ctx.guild.id, ctx.author.id, c["roblox_id"], c["roblox_name"], now()))
         db.commit()
         row(ctx.guild.id, ctx.author.id)
+        asyncio.create_task(self.sync_tier(ctx.guild.id, ctx.author.id))
         await ctx.send(embed=embed(f"{ctx.author.mention} is linked to Roblox **{discord.utils.escape_markdown(c['roblox_name'] or str(c['roblox_id']))}**."),
                        allowed_mentions=discord.AllowedMentions.none())
 
